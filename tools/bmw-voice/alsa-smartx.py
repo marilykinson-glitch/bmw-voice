@@ -122,6 +122,29 @@ class _SherpaKeywordSpotterConfig(ctypes.Structure):
     ]
 
 
+KWS_MIN_PHONES = 8
+
+
+def _full_phrase_keywords(path):
+    """Keyword lines with at least KWS_MIN_PHONES phones, as bytes; b"" if none qualify."""
+    keep = []
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                phones = line.split("@", 1)[0].split()
+                phones = [t for t in phones if not t.startswith(":") and not t.startswith("#")]
+                if len(phones) >= KWS_MIN_PHONES:
+                    keep.append(line)
+    except Exception:
+        return b""
+    if not keep:
+        return b""
+    return ("\n".join(keep) + "\n").encode("utf-8")
+
+
 class LocalKwsEngine:
     """Zero-network streaming 'Hey BMW' keyword spotter powered by libsherpa-onnx-c-api.so."""
 
@@ -218,9 +241,18 @@ class LocalKwsEngine:
 
             cfg.max_active_paths = 6
             cfg.num_trailing_blanks = 1
-            cfg.keywords_score = 3.0
-            cfg.keywords_threshold = 0.05
-            cfg.keywords_file = b_kwf
+            # Drive log 2026-11-29: the 5-phone "hey bim" entries fired on ordinary cabin talk
+            # while the full phrase did not need them, so only full-length phrases are spotted
+            # here; short or unclear calls still go through the wake-clip check.
+            b_kwbuf = _full_phrase_keywords(kwf)
+            self._keepalive.append(b_kwbuf)
+            cfg.keywords_score = 2.0
+            cfg.keywords_threshold = 0.18
+            if b_kwbuf:
+                cfg.keywords_buf = b_kwbuf
+                cfg.keywords_buf_size = len(b_kwbuf)
+            else:
+                cfg.keywords_file = b_kwf
 
             spotter = lib.SherpaOnnxCreateKeywordSpotter(ctypes.byref(cfg))
             if not spotter:

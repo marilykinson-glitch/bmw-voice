@@ -266,7 +266,7 @@ function parseOfflineVietnamese(rawText, speakerZone) {
     }
 
     const spokenTemp = extractSpokenTempC(low);
-    const deltaStepM = /(giảm|hạ|tăng)\s*(?:nhiệt\s*độ\s*|điều\s*hòa\s*)?([1-3](?:[.,]5)?|một|hai|ba)\s*độ/.exec(low);
+    const deltaStepM = /(giảm|hạ|tăng)\s*(?:nhiệt\s*độ\s*|điều\s*hòa\s*|máy\s*lạnh\s*)?(?:lên\s*|xuống\s*|thêm\s*)?([1-3](?:[.,]5)?|một|hai|ba)\s*độ/.exec(low);
     if (spokenTemp !== null) {
         clim.tempC = spokenTemp;
         clim.zone = zone;
@@ -283,6 +283,15 @@ function parseOfflineVietnamese(rawText, speakerZone) {
         hasClim = true;
     } else if (/(lạnh\s*quá|rét\s*quá|hơi\s*lạnh|cho\s*ấm\s*hơn|tăng\s*nhiệt)/.test(low)) {
         clim.deltaTempC = 1.5;
+        clim.zone = zone;
+        hasClim = true;
+    } else if (!clim.maxAc && /(giảm|hạ)\s*(điều\s*hòa|máy\s*lạnh)|(điều\s*hòa|máy\s*lạnh|nhiệt\s*độ)\s*(xuống|thấp\s*hơn)/.test(low)) {
+        // "giảm điều hòa xuống": no figure given, one degree down
+        clim.deltaTempC = -1;
+        clim.zone = zone;
+        hasClim = true;
+    } else if (/tăng\s*(điều\s*hòa|máy\s*lạnh)|(điều\s*hòa|máy\s*lạnh|nhiệt\s*độ)\s*(lên|cao\s*hơn)/.test(low) && !/(bật|mở)\s+(điều\s*hòa|máy\s*lạnh)/.test(low)) {
+        clim.deltaTempC = 1;
         clim.zone = zone;
         hasClim = true;
     }
@@ -365,14 +374,17 @@ function parseOfflineVietnamese(rawText, speakerZone) {
         const volVal = volCtxM ? extractSpokenPercent(volCtxM[1]) : null;
         if (volVal !== null) {
             calls.push({ name: 'control_media', args: { action: 'volume', volumePercent: Math.max(0, Math.min(100, volVal)) } });
-        } else if (/(tăng|to|mở\s*to)\s*(âm\s*lượng|tiếng|loa)|to\s*lên/.test(low)) {
+        } else if (/(tăng|to|mở\s*to)\s*(âm\s*lượng|tiếng|loa)|to\s*lên|(nhạc|tiếng|loa|âm\s*lượng)\s*(?:\S+\s+)?(lớn|to)\s*(hơn|lên)|(mở|bật|vặn|cho)\s*(lớn|to)\s*(hơn|lên|nữa)/.test(low)) {
             calls.push({ name: 'control_media', args: { action: 'volume_up' } });
-        } else if (/(giảm|nhỏ|hạ)\s*(âm\s*lượng|tiếng|loa)|nhỏ\s*(lại|xuống)/.test(low)) {
+        } else if (/(giảm|nhỏ|hạ)\s*(âm\s*lượng|tiếng|loa)|nhỏ\s*(lại|xuống)|(nhạc|tiếng|loa|âm\s*lượng)\s*(?:\S+\s+)?(nhỏ|bé)\s*(hơn|lại|xuống)|(mở|bật|vặn|cho)\s*(nhỏ|bé)\s*(hơn|lại|xuống|nữa)/.test(low)) {
             calls.push({ name: 'control_media', args: { action: 'volume_down' } });
         }
     }
 
-    if (/bài\s*(tiếp|kế|sau)|qua\s*bài|next\s*bài|chuyển\s*bài/.test(low)) {
+    const volumeAsked = calls.some((c) => c.name === 'control_media' && /^volume/.test(c.args.action));
+    if (volumeAsked) {
+        // "mở nhạc lớn hơn" is about loudness, not play/pause
+    } else if (/bài\s*(tiếp|kế|sau)|qua\s*bài|next\s*bài|chuyển\s*bài/.test(low)) {
         calls.push({ name: 'control_media', args: { action: 'next' } });
     } else if (/bài\s*(trước|cũ)|lùi\s*bài/.test(low)) {
         calls.push({ name: 'control_media', args: { action: 'previous' } });

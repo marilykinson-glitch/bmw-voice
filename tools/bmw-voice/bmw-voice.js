@@ -31,7 +31,7 @@ const NluBrain = require('./nlu-brain');
 const OfflineAi = require('./offline-ai');
 const { IpaOverlay } = require('./ipa-overlay');
 
-const VERSION = '1.2.2';
+const VERSION = '1.2.3';
 const FW_TAG = 'bmw-voice';
 const APP_RE = /^bmw_voice\d*$/;
 
@@ -500,6 +500,9 @@ class BmwVoiceDaemon {
             ? 'Xin lỗi, tôi chưa hiểu lệnh này.'
             : NluBrain.formatSpeechTextVi(rawText);
         if (!spoken) return false;
+        // People react out loud to what the car just did; keep the wake listener shut from the
+        // result until the reply starts playing (the playback hold below then takes over).
+        this.micStream.holdCooldown(6000);
         try {
             const cacheDir = path.join(this.cfg.state, 'tts-cache');
             mkdirp(cacheDir);
@@ -822,6 +825,16 @@ class BmwVoiceDaemon {
         let turn = null;
         const zone = (utt.analysis && utt.analysis.speakerZone === 'passenger') ? 'passenger' : 'driver';
         const isShortWakeClip = !!(utt && typeof utt.durationMs === 'number' && utt.durationMs > 0 && utt.durationMs <= 1950);
+        // Second opinion from the on-device recogniser, logged next to the cloud verdict.
+        const offP = (this.offlineWorker && this.offlineWorker.sttReady)
+            ? OfflineAi.transcribeOfflineVi({
+                wavBase64: utt.wavBuffer.toString('base64'),
+                offlineDir: this.cfg.offlineDir,
+                workDir: this.cfg.run,
+                worker: this.offlineWorker,
+            }).then((r) => String((r && r.transcript) || ''), (e) => 'ERR ' + e.message)
+            : Promise.resolve(null);
+        let offText = null;
         try {
             turn = await NluBrain.processVoiceOrText({
                 audioWavBase64: utt.wavBuffer.toString('base64'),
@@ -837,8 +850,16 @@ class BmwVoiceDaemon {
                 carController: this.car,
                 uplinkOpts: this.uplinkOpts,
             });
+            offText = await offP;
         } finally {
             this.wakeCheckBusy = false;
+        }
+        const wakeDiag = ' eng=' + ((turn && turn.engine) || '') + ' off=' + (offText === null ? 'n/a' : '"' + offText + '"');
+        if (turn && !turn.ignored) {
+            this.wakeClipSeq = ((this.wakeClipSeq || 0) % 8) + 1;
+            try { fs.writeFileSync(path.join(this.cfg.run, 'wake_ok_' + this.wakeClipSeq + '.wav'), utt.wavBuffer); } catch (e) {}
+            this.log('Wake clip ACCEPTED #' + this.wakeClipSeq + ': dur=' + (utt.durationMs || 0) + 'ms snr=' + (utt.snrDb || 0)
+                + ' tr="' + (turn.transcript || '') + '"' + wakeDiag);
         }
 
         if (turn && turn.netError) {
@@ -856,7 +877,7 @@ class BmwVoiceDaemon {
         // 1. Cabin chatter without "Hey BMW" -> silently ignore (zero UI popups, zero status churn)
         if (!turn || turn.ignored) {
             this.log('Wake clip ignored: dur=' + (utt.durationMs || 0) + 'ms snr=' + (utt.snrDb || 0)
-                + ' tr="' + ((turn && turn.transcript) || '') + '"');
+                + ' tr="' + ((turn && turn.transcript) || '') + '"' + wakeDiag);
             return;
         }
 
