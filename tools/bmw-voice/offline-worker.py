@@ -394,8 +394,8 @@ def _load_wav_best_mono_trimmed(wav_path):
     if w_rms:
         s_rms = sorted(w_rms)
         floor = s_rms[int(len(s_rms) * 0.15)]
-        pk = s_rms[-1]
-        thr = max(floor * 2.1, pk * 0.12, 180.0)
+        p90 = s_rms[min(len(s_rms) - 1, int(len(s_rms) * 0.90))]
+        thr = max(floor * 1.9, min(p90 * 0.18, 1200.0), 140.0)
         first = 0
         last = len(w_rms) - 1
         while first < len(w_rms) and w_rms[first] < thr:
@@ -403,14 +403,14 @@ def _load_wav_best_mono_trimmed(wav_path):
         while last > first and w_rms[last] < thr:
             last -= 1
         if first <= last:
-            pad = max(1, int(0.18 / 0.04))
+            pad = max(1, int(0.22 / 0.04))
             i0 = max(0, (first - pad) * win)
             i1 = min(n, (last + 1 + pad) * win)
             if (i1 - i0) >= int(sr * 0.45):
                 mono = mono[i0:i1]
 
     inv = 1.0 / 32768.0
-    return sr, [x * inv for x in mono]
+    return sr, array.array("f", (x * inv for x in mono))
 
 
 def _write_wav_float_mono(out_path, sr, n, ptr):
@@ -572,7 +572,7 @@ def run_worker(offline_dir):
                     if not floats:
                         _emit({"event": "stt_result", "reqId": req_id, "ok": True, "text": "", "elapsedMs": 0})
                         continue
-                    fbuf = (ctypes.c_float * len(floats))(*floats)
+                    fbuf = (ctypes.c_float * len(floats)).from_buffer(floats)
                     st = lib.SherpaOnnxCreateOfflineStream(rec)
                     lib.SherpaOnnxAcceptWaveformOffline(st, int(sr), fbuf, len(floats))
                     lib.SherpaOnnxDecodeOfflineStream(rec, st)

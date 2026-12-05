@@ -21,6 +21,7 @@
  */
 const fs = require('fs');
 const net = require('net');
+const path = require('path');
 
 const env = (k, d) => (process.env[k] !== undefined && process.env[k] !== '' ? process.env[k] : d);
 const CATALOG_PATH = env('BV_CATALOG', '/etc/oap/someip/someip-interfaces.json');
@@ -36,12 +37,16 @@ const APPMGMTS = [
 // 1=Bronze, 2=Bronze/White, 3=Orange, 4=Orange/White, 5=White, 6=Blue, 7=Blue/White, 8=Green, 9=Green/White, 10=Lilac, 11=Lilac/White
 const OEM_AMBIENT_COLORS = {
     bronze: { name: 'Đồng Bronze', hex: '#D97706', r: 217, g: 119, b: 6, menuIdx: 1 },
+    bronze_white: { name: 'Đồng / Trắng', hex: '#F59E0B', r: 245, g: 158, b: 11, menuIdx: 2 },
     orange: { name: 'Cam BMW', hex: '#FF5500', r: 254, g: 85, b: 0, menuIdx: 3 },
+    orange_white: { name: 'Cam / Trắng', hex: '#FF8533', r: 254, g: 133, b: 51, menuIdx: 4 },
     white: { name: 'Trắng', hex: '#F1F5F9', r: 241, g: 245, b: 249, menuIdx: 5 },
     blue: { name: 'Xanh BMW', hex: '#0066FF', r: 0, g: 102, b: 254, menuIdx: 6 },
     cyan: { name: 'Xanh băng', hex: '#00D4FF', r: 0, g: 212, b: 254, menuIdx: 7 },
     green: { name: 'Xanh lá', hex: '#22C55E', r: 34, g: 197, b: 94, menuIdx: 8 },
+    green_white: { name: 'Xanh lá / Trắng', hex: '#4ADE80', r: 74, g: 222, b: 128, menuIdx: 9 },
     lilac: { name: 'Tím Lilac', hex: '#A855F7', r: 168, g: 85, b: 247, menuIdx: 10 },
+    lilac_white: { name: 'Tím / Trắng', hex: '#C084FC', r: 192, g: 132, b: 252, menuIdx: 11 },
     red: { name: 'Đỏ / Cam thể thao', hex: '#FF2E4C', r: 254, g: 30, b: 56, menuIdx: 3, customRgbOnly: true },
 };
 
@@ -55,6 +60,10 @@ function resolveAmbientColor(raw) {
     if (!raw) return null;
     const k = String(raw).trim().toLowerCase();
     if (OEM_AMBIENT_COLORS[k]) return Object.assign({ key: k }, OEM_AMBIENT_COLORS[k]);
+    if (/(đồng|vàng|bronze).*trắng|bronze_white/.test(k)) return Object.assign({ key: 'bronze_white' }, OEM_AMBIENT_COLORS.bronze_white);
+    if (/(cam|orange).*trắng|orange_white/.test(k)) return Object.assign({ key: 'orange_white' }, OEM_AMBIENT_COLORS.orange_white);
+    if (/(xanh\s*(?:lá|lục)|green).*trắng|green_white/.test(k)) return Object.assign({ key: 'green_white' }, OEM_AMBIENT_COLORS.green_white);
+    if (/(tím|hồng|lilac|purple).*trắng|lilac_white/.test(k)) return Object.assign({ key: 'lilac_white' }, OEM_AMBIENT_COLORS.lilac_white);
     if (/đồng|vàng|amber|gold|bronze/.test(k)) return Object.assign({ key: 'bronze' }, OEM_AMBIENT_COLORS.bronze);
     if (/cam|orange/.test(k)) return Object.assign({ key: 'orange' }, OEM_AMBIENT_COLORS.orange);
     if (/đỏ|red/.test(k)) return Object.assign({ key: 'red' }, OEM_AMBIENT_COLORS.red);
@@ -66,12 +75,108 @@ function resolveAmbientColor(raw) {
     return null;
 }
 
+function findAmbientByMenuIdx(idx) {
+    const n = Number(idx);
+    const keys = Object.keys(OEM_AMBIENT_COLORS);
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (!OEM_AMBIENT_COLORS[k].customRgbOnly && OEM_AMBIENT_COLORS[k].menuIdx === n) {
+            return Object.assign({ key: k }, OEM_AMBIENT_COLORS[k]);
+        }
+    }
+    return null;
+}
+
+const NOOP_ENUM_PRIORITY = [
+    'KEINE_AENDERUNG', 'KEINE_BEDIENUNG', 'NICHT_BETAETIGT', 'UNVERAENDERT',
+    'NO_CHANGE', 'NO_ACTION', 'SIGNAL_UNGUELTIG', 'UNGUELTIG', 'UNBEFUELLT', 'INVALID', 'INIT',
+];
+
+function matchSingleEnumCandidate(enumDef, val) {
+    if (!enumDef || !enumDef.items) return undefined;
+    const items = enumDef.items;
+    const keys = Object.keys(items);
+    if (!keys.length) return val;
+
+    if (typeof val === 'string') {
+        if (items[val] !== undefined) return val;
+        const up = val.toUpperCase();
+        for (let i = 0; i < keys.length; i++) {
+            if (keys[i].toUpperCase() === up) return keys[i];
+        }
+        if (val === '__NOOP__' || /SIGNAL_UNGUELTIG|KEINE_AENDERUNG/.test(up)) {
+            for (let p = 0; p < NOOP_ENUM_PRIORITY.length; p++) {
+                const tok = NOOP_ENUM_PRIORITY[p];
+                for (let k = 0; k < keys.length; k++) {
+                    if (keys[k].toUpperCase() === tok || keys[k].toUpperCase().indexOf(tok) >= 0) return keys[k];
+                }
+            }
+            return undefined;
+        }
+        const numSuffixM = /^([A-Z0-9]+)_(\d+)$/.exec(up);
+        if (numSuffixM) {
+            const pref = numSuffixM[1];
+            const num = Number(numSuffixM[2]);
+            for (let i = 0; i < keys.length; i++) {
+                const ku = keys[i].toUpperCase();
+                if (ku.indexOf(pref) >= 0 && new RegExp('_' + num + '$').test(ku)) return keys[i];
+            }
+            for (let i = 0; i < keys.length; i++) {
+                if (new RegExp('_' + num + '$').test(keys[i].toUpperCase())) return keys[i];
+            }
+            for (let i = 0; i < keys.length; i++) {
+                if (items[keys[i]] === num) return keys[i];
+            }
+        }
+        if (/^(EIN|AN|AKTIV|ACTIVE|ON)$|_AN$|_ACTIVE$/.test(up)) {
+            for (let i = 0; i < keys.length; i++) {
+                const ku = keys[i].toUpperCase();
+                if (!/KEIN|NICHT|INAKTIV|AUS|OFF|UNGUELTIG/.test(ku) && /(^|_)(EIN|AKTIV|ACTIVE|AN|ON)$/.test(ku)) return keys[i];
+            }
+            for (let i = 0; i < keys.length; i++) {
+                if (items[keys[i]] === 1) return keys[i];
+            }
+        }
+        if (/^(AUS|OFF|INAKTIV|INACTIVE)$|_AUS$|_INACTIVE$/.test(up)) {
+            for (let i = 0; i < keys.length; i++) {
+                const ku = keys[i].toUpperCase();
+                if (!/UNGUELTIG|PAUS/.test(ku) && /(^|_)(AUS|INAKTIV|INACTIVE|OFF)$/.test(ku)) return keys[i];
+            }
+            for (let i = 0; i < keys.length; i++) {
+                if (items[keys[i]] === 0) return keys[i];
+            }
+        }
+        if (/UMLUFT|FRISCHLUFT|SPORT|COMFORT|ECO|ADAPTIVE|MOTORSOUND/.test(up)) {
+            const sub = up.replace(/^(?:MOTORSOUND_|FES_|MODE_)/, '');
+            for (let i = 0; i < keys.length; i++) {
+                if (keys[i].toUpperCase() === up) return keys[i];
+            }
+            for (let i = 0; i < keys.length; i++) {
+                const ku = keys[i].toUpperCase();
+                if (ku.indexOf(sub) >= 0 && !(sub === 'SPORT' && /PLUS|EXPERT/.test(ku))) return keys[i];
+            }
+        }
+        return undefined;
+    }
+
+    for (let i = 0; i < keys.length; i++) {
+        if (items[keys[i]] === val) return keys[i];
+    }
+    return undefined;
+}
+
 function enumKeyForValue(enumDef, val) {
     if (!enumDef || !enumDef.items) return val;
-    if (typeof val === 'string' && enumDef.items[val] !== undefined) return val;
     const keys = Object.keys(enumDef.items);
-    for (let i = 0; i < keys.length; i++) {
-        if (enumDef.items[keys[i]] === val) return keys[i];
+    if (!keys.length) return val;
+    if (Array.isArray(val)) {
+        for (let i = 0; i < val.length; i++) {
+            const hit = matchSingleEnumCandidate(enumDef, val[i]);
+            if (hit !== undefined) return hit;
+        }
+    } else if (val !== undefined) {
+        const hit = matchSingleEnumCandidate(enumDef, val);
+        if (hit !== undefined) return hit;
     }
     if (enumDef.defaultValue !== undefined) {
         for (let j = 0; j < keys.length; j++) {
@@ -81,8 +186,17 @@ function enumKeyForValue(enumDef, val) {
     return keys[0];
 }
 
-function coerceByDataRef(datatypes, dataRef, val, depth) {
+function resolveTypeDef(datatypes, dataRef, depth) {
+    if (!datatypes || !dataRef || (depth || 0) > 7) return null;
+    const t = datatypes[dataRef];
+    if (!t) return null;
+    if (t.type === 'typedef' && t.dataRef) return resolveTypeDef(datatypes, t.dataRef, (depth || 0) + 1);
+    return t;
+}
+
+function coerceByDataRef(datatypes, dataRef, val, depth, opts) {
     if (!datatypes || !dataRef || (depth || 0) > 7) return val;
+    const o = opts || {};
     const t = datatypes[dataRef];
     if (!t) {
         if (val !== undefined) return val;
@@ -91,7 +205,7 @@ function coerceByDataRef(datatypes, dataRef, val, depth) {
         return 0;
     }
     if (t.type === 'typedef' && t.dataRef) {
-        return coerceByDataRef(datatypes, t.dataRef, val !== undefined ? val : t.defaultValue, (depth || 0) + 1);
+        return coerceByDataRef(datatypes, t.dataRef, val !== undefined ? val : t.defaultValue, (depth || 0) + 1, o);
     }
     if (t.type === 'enum') {
         return enumKeyForValue(t, val !== undefined ? val : t.defaultValue);
@@ -99,18 +213,86 @@ function coerceByDataRef(datatypes, dataRef, val, depth) {
     if (t.type === 'struct' && Array.isArray(t.members)) {
         const out = {};
         const src = (val && typeof val === 'object') ? val : {};
+        const srcKeys = Object.keys(src);
+        const baseObj = (o.baseObj && typeof o.baseObj === 'object') ? o.baseObj : null;
+        const aliases = Array.isArray(src._aliases) ? src._aliases : [];
+
         for (let i = 0; i < t.members.length; i++) {
             const mb = t.members[i];
-            const raw = src[mb.name] !== undefined ? src[mb.name] : mb.defaultValue;
-            out[mb.name] = coerceByDataRef(datatypes, mb.dataRef, raw, (depth || 0) + 1);
+            let raw = src[mb.name];
+            let usedKey = raw !== undefined ? mb.name : '';
+
+            if (raw === undefined) {
+                const mbLow = mb.name.toLowerCase();
+                for (let sk = 0; sk < srcKeys.length; sk++) {
+                    const k = srcKeys[sk];
+                    if (k === '_aliases') continue;
+                    if (k.toLowerCase() === mbLow && src[k] !== undefined) {
+                        raw = src[k];
+                        usedKey = k;
+                        break;
+                    }
+                }
+            }
+            if (raw === undefined && aliases.length) {
+                for (let ai = 0; ai < aliases.length; ai++) {
+                    const al = aliases[ai];
+                    if (!al || !Array.isArray(al.names)) continue;
+                    for (let ni = 0; ni < al.names.length; ni++) {
+                        if (al.names[ni].toLowerCase() === mb.name.toLowerCase()) {
+                            raw = al.value;
+                            usedKey = '_alias';
+                            break;
+                        }
+                    }
+                    if (raw !== undefined) break;
+                }
+            }
+            if (usedKey && o.matchedKeys) o.matchedKeys[usedKey] = true;
+
+            if (raw === undefined) {
+                if (baseObj && baseObj[mb.name] !== undefined) {
+                    out[mb.name] = coerceByDataRef(datatypes, mb.dataRef, baseObj[mb.name], (depth || 0) + 1, { commandStruct: false });
+                    continue;
+                }
+                if (o.commandStruct) {
+                    const resolved = resolveTypeDef(datatypes, mb.dataRef, 0);
+                    if (resolved && resolved.type === 'enum') {
+                        const noopKey = matchSingleEnumCandidate(resolved, '__NOOP__');
+                        if (noopKey !== undefined) {
+                            out[mb.name] = noopKey;
+                            continue;
+                        }
+                    } else if (mb.defaultValue === undefined && (!resolved || resolved.type === 'number' || resolved.type === 'integer' || !resolved.type)
+                        && !/Bool|String/i.test(String(mb.dataRef))
+                        && /temp|target|stage|level|stufe|intensity|blower|colour|color|bright|pos|shd|esh/i.test(mb.name)) {
+                        out[mb.name] = 255;
+                        continue;
+                    }
+                }
+                raw = mb.defaultValue;
+            }
+            out[mb.name] = coerceByDataRef(datatypes, mb.dataRef, raw, (depth || 0) + 1, { commandStruct: o.commandStruct });
         }
         return out;
     }
     if (t.type === 'array' && t.dataRef) {
         const arr = Array.isArray(val) ? val : [];
-        return arr.map((item) => coerceByDataRef(datatypes, t.dataRef, item, (depth || 0) + 1));
+        return arr.map((item) => coerceByDataRef(datatypes, t.dataRef, item, (depth || 0) + 1, o));
     }
     return val !== undefined ? val : (t.defaultValue !== undefined ? t.defaultValue : 0);
+}
+
+function decodeFesDriveMode(raw) {
+    if (raw === null || raw === undefined || raw === 0 || raw === 61 || raw === 62 || raw === 63 || raw === 255) return null;
+    const s = String(raw).toUpperCase();
+    if (/UNGUELTIG|UNBEFUELLT|INITIALISIERUNG|NICHT_VERFUEGBAR|RESERVIERT|FEHLER/.test(s)) return null;
+    if (raw === 2 || raw === 23 || raw === 28 || /SPORT_EXPERT|SPORT_PLUS|RACE|TRACK/.test(s)) return 'sport';
+    if (raw === 1 || raw === 3 || raw === 16 || /SPORT/.test(s)) return 'sport';
+    if (raw === 7 || raw === 8 || raw === 9 || /ECO_PRO|\bECO\b/.test(s)) return 'eco';
+    if (raw === 10 || /ADAPTIVE/.test(s)) return 'adaptive';
+    if (raw === 4 || raw === 5 || raw === 6 || /COMFORT/.test(s)) return 'comfort';
+    return null;
 }
 
 function snapBmwIhkaTempC(tempC) {
@@ -145,6 +327,14 @@ function createInitialState() {
         speedKmh: 0,
         rpm: 0,
         gear: 'P',
+        driveMode: 'comfort',
+        exhaustMode: 'oem',
+        cameraView: 'off',
+        interiorLightOn: false,
+        doorsLocked: false,
+        trunkOpen: false,
+        mirrorsFolded: false,
+        blindsOpen: false,
         engineRunning: false,
         coolantTempC: 86,
         oilTempC: 90,
@@ -158,11 +348,13 @@ function createInitialState() {
         windows: { fl: 0, fr: 0, rl: 0, rr: 0 },
         climate: {
             on: true,
+            auto: true,
             tempDriverC: 22.5,
             tempPassengerC: 22.5,
             fanLevel: 2,
             maxAc: false,
             defrost: false,
+            rearDefrost: false,
             freshAir: true,
             sync: false,
             seatHeatDriver: 0,
@@ -272,12 +464,15 @@ class CarController {
             onStateChange: null,
             onPttEvent: null,
             shouldFireImmediateShortPress: null,
+            isPttEnabled: null,
             onLog: () => {},
         }, opts || {});
         this.state = createInitialState();
         this.proxies = {};
         this.proxyIfaceMap = {};
+        this.liveStructs = {};
         this.db = null;
+        this.lockSeq = 1;
         this.observedTempRaw = null;
         this.pttDownAt = 0;
         this.pttLongTimer = null;
@@ -430,13 +625,13 @@ class CarController {
         return avail;
     }
 
-    coerceFieldPayload(proxyKey, fieldName, payload) {
+    coerceFieldPayload(proxyKey, fieldName, payload, opts) {
         if (!this.db || !this.db.datatypes || !this.db.interfaces) return payload;
         const ifaceName = this.proxyIfaceMap[proxyKey];
         const iv = ifaceName && this.db.interfaces[ifaceName];
         const fd = iv && iv.fields && iv.fields[fieldName];
         if (!fd || !fd.dataRef) return payload;
-        return coerceByDataRef(this.db.datatypes, fd.dataRef, payload, 0);
+        return coerceByDataRef(this.db.datatypes, fd.dataRef, payload, 0, opts);
     }
 
     coerceMethodArgs(proxyKey, methodName, rawArgs) {
@@ -454,15 +649,68 @@ class CarController {
         return out;
     }
 
-    async setFieldIfAvailable(proxyKey, fieldName, payload, timeoutMs) {
+    async setFieldIfAvailable(proxyKey, fieldName, payload, timeoutMs, coerceOpts) {
         if (!(await this.isProxyAvailable(proxyKey))) return { ok: false, reason: 'unavailable' };
         const px = this.proxies[proxyKey];
-        const coerced = this.coerceFieldPayload(proxyKey, fieldName, payload);
+        const coerced = this.coerceFieldPayload(proxyKey, fieldName, payload, coerceOpts);
         try {
             const res = await this.nativeTick(() => px.setValue(fieldName, coerced, timeoutMs || 2800));
             return { ok: true, response: res };
         } catch (e) {
             this.log('ERR set ' + proxyKey + '.' + fieldName + ': ' + e.message);
+            return { ok: false, error: e.message };
+        }
+    }
+
+    async setStructFieldMerged(proxyKey, fieldName, patch, opts) {
+        if (!(await this.isProxyAvailable(proxyKey))) return { ok: false, reason: 'unavailable' };
+        const o = opts || {};
+        const mode = o.mode || 'command';
+        const px = this.proxies[proxyKey];
+        const cacheKey = proxyKey + '.' + fieldName;
+        let baseObj = null;
+
+        if (mode === 'rmw') {
+            baseObj = this.liveStructs[cacheKey] || null;
+            if (!baseObj && typeof px.getValue === 'function') {
+                try {
+                    const liveVal = await this.nativeTick(() => px.getValue(fieldName, 900));
+                    if (liveVal && typeof liveVal === 'object') {
+                        baseObj = liveVal;
+                        this.liveStructs[cacheKey] = liveVal;
+                    }
+                } catch (e) {}
+            }
+        }
+
+        const matchedKeys = {};
+        const coerced = this.coerceFieldPayload(proxyKey, fieldName, patch, {
+            commandStruct: mode === 'command',
+            baseObj,
+            matchedKeys,
+        });
+
+        if (patch && typeof patch === 'object' && this.db && this.db.datatypes && this.db.interfaces) {
+            const ifaceName = this.proxyIfaceMap[proxyKey];
+            const iv = ifaceName && this.db.interfaces[ifaceName];
+            const fd = iv && iv.fields && iv.fields[fieldName];
+            const st = fd && fd.dataRef && resolveTypeDef(this.db.datatypes, fd.dataRef, 0);
+            if (st && st.type === 'struct') {
+                const missed = Object.keys(patch).filter((k) => k !== '_aliases' && !matchedKeys[k]);
+                if (missed.length) {
+                    this.log('WARN schema mismatch on ' + cacheKey + ': ' + missed.join(','));
+                }
+            }
+        }
+
+        try {
+            const res = await this.nativeTick(() => px.setValue(fieldName, coerced, o.timeoutMs || 2800));
+            if (mode === 'rmw' && coerced && typeof coerced === 'object') {
+                this.liveStructs[cacheKey] = coerced;
+            }
+            return { ok: true, response: res };
+        } catch (e) {
+            this.log('ERR set ' + cacheKey + ': ' + e.message);
             return { ok: false, error: e.message };
         }
     }
@@ -529,10 +777,10 @@ class CarController {
         return false;
     }
 
-    async getLiveMainSinkInfo() {
+    async getLiveMainSinkInfo(timeoutMs) {
         if (!(await this.isProxyAvailable('audioCmd'))) return null;
         try {
-            const sinks = await this.callMethodIfAvailable('audioCmd', 'getListMainSinks', {}, 1500);
+            const sinks = await this.callMethodIfAvailable('audioCmd', 'getListMainSinks', {}, timeoutMs || 1500);
             const list = (sinks && sinks.ok && sinks.response && sinks.response.listMainSinks) || [];
             for (let i = 0; i < list.length; i++) {
                 if (list[i] && Number(list[i].sinkID) === 1 && typeof list[i].volume === 'number') {
@@ -560,18 +808,19 @@ class CarController {
     async duckMusicForListening(opts) {
         const o = opts || {};
         if (!this.state.liveCar || this.state.callActive || this._duckSavedVol !== null) return false;
-        const sink = await this.getLiveMainSinkInfo();
-        if (!sink || sink.muted || typeof sink.volume !== 'number' || sink.volume <= 10) return false;
 
-        // Guard: NEVER call setVolume when music is paused/silent!
+        // Guard: NEVER query or call setVolume when music is paused/silent!
         const audible = o.hasRefChannel ? !!o.speakerPlaying : this.hasActiveMediaPlayer();
         if (!audible) {
             this.log('Audio duck skipped (music paused/silent)');
             return false;
         }
 
+        const sink = await this.getLiveMainSinkInfo(800);
+        if (!sink || sink.muted || typeof sink.volume !== 'number' || sink.volume <= 10) return false;
+
         const target = 6;
-        const r = await this.callMethodIfAvailable('audioCmd', 'setVolume', { sinkID: 1, volume: target }, 1200);
+        const r = await this.callMethodIfAvailable('audioCmd', 'setVolume', { sinkID: 1, volume: target }, 1000);
         if (r && r.ok) {
             this._duckSavedVol = sink.volume;
             this.log('Audio ducked for mic: ' + sink.volume + ' -> ' + target);
@@ -595,7 +844,9 @@ class CarController {
      * (`sourceID: 1048 -> sinkID: 1024 MediaSink_Front`, Overlay class 2).
      * Gently ducks CarPlay / Android Auto / Bluetooth music while speaking and restores music cleanly after.
      */
-    playOverlayWav(wavPath, durationMs) {
+    playOverlayWav(wavPath, durationMs, opts) {
+        const o = opts || {};
+        const tailMs = (typeof o.tailMs === 'number' && o.tailMs >= 0) ? o.tailMs : 420;
         const task = async () => {
             if (!wavPath || !fs.existsSync(wavPath) || this.state.callActive) return false;
             if (!(await this.isProxyAvailable('audioCmd')) || !(await this.isProxyAvailable('mediaOverlay'))) {
@@ -628,7 +879,7 @@ class CarController {
                 if (!pf || !pf.ok || (pf.response && pf.response.EntError && pf.response.EntError !== 'OK' && pf.response.EntError !== 0)) {
                     return false;
                 }
-                const waitMs = Math.max(250, Math.min(9000, (Number(durationMs) || 2600) + 420));
+                const waitMs = Math.max(180, Math.min(9000, (Number(durationMs) || 2600) + tailMs));
                 await new Promise((r) => setTimeout(r, waitMs));
                 return true;
             } catch (e) {
@@ -702,14 +953,31 @@ class CarController {
             }
         });
 
-        addBinding('vehicle2', 'de.bmw.infotainment.vehicle.Vehicle2', ['statusCarSpeed2'], [], (f, v) => {
-            if (v && f === 'statusCarSpeed2' && v.speedVehicleCentreOfGravity !== undefined && v.speedVehicleCentreOfGravity !== 65535) {
+        addBinding('vehicle2', 'de.bmw.infotainment.vehicle.Vehicle2', [
+            'statusCarSpeed2',
+            'statusZVStatus',
+            'remoteControlDoor',
+        ], [], (f, v) => {
+            if (!v) return;
+            if (f === 'statusCarSpeed2' && v.speedVehicleCentreOfGravity !== undefined && v.speedVehicleCentreOfGravity !== 65535) {
                 const nextSpd = +(v.speedVehicleCentreOfGravity * 0.015625).toFixed(1);
                 const now = Date.now();
                 if (nextSpd === this.state.speedKmh) return;
                 if ((nextSpd > 2) === (this.state.speedKmh > 2) && Math.abs(nextSpd - this.state.speedKmh) < 0.8 && (now - this.lastSpeedEmitAt) < 500) return;
                 this.lastSpeedEmitAt = now;
                 this.patchState({ speedKmh: nextSpd });
+            } else if (f === 'statusZVStatus') {
+                const patch = {};
+                if (typeof v.statusCentralLockingSystem === 'number') {
+                    if (v.statusCentralLockingSystem === 1) patch.doorsLocked = false;
+                    else if (v.statusCentralLockingSystem === 2 || v.statusCentralLockingSystem === 3) patch.doorsLocked = true;
+                }
+                if (v.statusContactBootLid === 1 || v.statusContactBootLid === 'HK_IST_OFFEN') {
+                    patch.trunkOpen = true;
+                } else if (v.statusContactBootLid === 0 || v.statusContactBootLid === 'HK_IST_GESCHLOSSEN') {
+                    patch.trunkOpen = false;
+                }
+                if (Object.keys(patch).length > 0) this.patchState(patch);
             }
         });
 
@@ -770,6 +1038,7 @@ class CarController {
             const prev = this.lastSpeechDialogState;
             this.lastSpeechDialogState = v;
             if (isInitialRead) return;
+            if (this.opts.isPttEnabled && !this.opts.isPttEnabled()) return;
             const sVal = String(v).toUpperCase();
             const isIdle = (v === 0 || v === 1 || /^(IDLE|NONE|INACTIVE|ABORTED|STOPPED|OFF|0|1)$/.test(sVal));
             if (!isIdle && prev !== v) {
@@ -827,6 +1096,11 @@ class CarController {
                     const flv = Math.min(5, v.statusBlowerSettingDR);
                     if (flv !== this.state.climate.fanLevel) { this.state.climate.fanLevel = flv; changed = true; }
                 }
+                if (v.statusAirConditioningOnDR !== undefined || v.statusOnDR !== undefined) {
+                    const rawOn = String(v.statusAirConditioningOnDR !== undefined ? v.statusAirConditioningOnDR : v.statusOnDR).toUpperCase();
+                    if (/EIN|AN|1|TRUE/.test(rawOn) && !this.state.climate.on) { this.state.climate.on = true; changed = true; }
+                    else if (/AUS|OFF|0|FALSE/.test(rawOn) && this.state.climate.on) { this.state.climate.on = false; changed = true; }
+                }
                 if (changed) this.emitState();
             } else if (f === 'statusAirConditionPSStatus') {
                 if (typeof v.temperatureTargetPSIHKA === 'number' && v.temperatureTargetPSIHKA !== 255) {
@@ -838,14 +1112,64 @@ class CarController {
                 }
             }
         });
-        addBinding('sp18Climate1', 'de.bmw.infotainment.climate.Climate', ['acSpecialFunction', 'seatAutoClimateDR', 'seatAutoClimatePS'], []);
+        addBinding('sp18Climate1', 'de.bmw.infotainment.climate.Climate', ['acSpecialFunction', 'seatAutoClimateDR', 'seatAutoClimatePS'], [], (f, v) => {
+            if (!v || typeof v !== 'object') return;
+            this.liveStructs['sp18Climate1.' + f] = v;
+        });
         addBinding('sp18Comfort2', 'de.bmw.infotainment.misc.ComfortFunction2', ['seatMassageFL', 'seatMassageFR'], []);
         addBinding('sp18WheelHeat', 'de.bmw.body.steeringwheelcomfort.SteeringWheelClimate', [], ['requestHeating']);
-        addBinding('sp18Ambient', 'de.bmw.infotainment.misc.ComfortFunctionIuK', ['ambientLightInteriorColour', 'statusAmbientLightInteriorColour'], []);
+        addBinding('sp18Ambient', 'de.bmw.infotainment.misc.ComfortFunctionIuK', ['ambientLightInteriorColour', 'statusAmbientLightInteriorColour'], [], (f, v) => {
+            if (!v || typeof v !== 'object') return;
+            if (f === 'ambientLightInteriorColour') {
+                this.liveStructs['sp18Ambient.ambientLightInteriorColour'] = v;
+            }
+            const modeStr = String(v.controlModeAmbientePanoramicRoofInteriorLighting || v.statusModeAmbientePanoramicRoofInteriorLighting || '').toUpperCase();
+            const menuStr = String(v.controlMenuAmbientePanoramicRoofInteriorLighting || v.statusMenuAmbientePanoramicRoofInteriorLighting || '').toUpperCase();
+            const brightVal = v.controlBrightnessValueBrightnessOffsetAmbientePanoramicRoofInteriorLighting !== undefined
+                ? v.controlBrightnessValueBrightnessOffsetAmbientePanoramicRoofInteriorLighting
+                : v.statusBrightnessValueBrightnessOffsetAmbientePanoramicRoofInteriorLighting;
+            let changed = false;
+            if (/EIN|AN/.test(modeStr) && !this.state.ambient.on) { this.state.ambient.on = true; changed = true; }
+            else if (/AUS|OFF/.test(modeStr) && this.state.ambient.on) { this.state.ambient.on = false; changed = true; }
+            if (typeof brightVal === 'number' && brightVal >= 5 && brightVal <= 100 && brightVal !== this.state.ambient.brightness) {
+                this.state.ambient.brightness = Math.round(brightVal);
+                changed = true;
+            }
+            const mm = /FARBAUSWAHL_(\d+)/.exec(menuStr);
+            if (mm) {
+                const col = findAmbientByMenuIdx(mm[1]);
+                if (col && col.key !== this.state.ambient.key) {
+                    this.state.ambient.key = col.key;
+                    this.state.ambient.name = col.name;
+                    this.state.ambient.hex = col.hex;
+                    changed = true;
+                }
+            }
+            if (changed) this.emitState();
+        });
         addBinding('windowLifter', 'de.bmw.body.windowmaster.WindowLifter', [], ['moveWindow']);
-        addBinding('sp18SunRoof', 'de.bmw.body.doorsandwindows.SunProtectionRoofWindows', ['operationSHDMDS'], []);
-        addBinding('sp18RoofSys', 'de.bmw.infrastructure.ControlRoofsystem', ['controlRoofSystem'], []);
+        addBinding('sp18SunRoof', 'de.bmw.body.doorsandwindows.SunProtectionRoofWindows', ['operationSHDMDS', 'controlShadowingPanoramicRoof'], []);
+        addBinding('sp18RoofSys', 'de.bmw.infrastructure.ControlRoofsystem', ['controlRoofSystem'], [], (f, v) => {
+            if (v && typeof v === 'object') this.liveStructs['sp18RoofSys.' + f] = v;
+        });
         addBinding('ipaLight', 'de.bmw.body.interiorillumination.IpaInteriorLight', [], ['setIpaLightingInterior']);
+        addBinding('flexLight', 'de.bmw.body.interiorillumination.flexlight.FlexLight', ['interiorLightActive'], ['setReadingLight', 'deactivateAllReadingLights']);
+        addBinding('sunBlinds', 'de.bmw.body.doorsandwindows.SunBlinds', ['blindStatusList'], ['openSideAndRearBlinds', 'closeSideAndRearBlinds']);
+        addBinding('sp18LockGw', 'de.bmw.body.centrallockingsystem.CentralLockingSystemGW', ['requestCentralLockingSystem'], []);
+        addBinding('locks', 'de.bmw.body.caraccess.CenterLockingService', [], ['requestLock', 'requestUnlock', 'requestOpenBootlid']);
+        addBinding('mirrors', 'de.bmw.body.ExteriorMirrorDynamicControl', [], ['requestExtMirrorFolding']);
+        addBinding('fes', 'de.bmw.infotainment.drivingexcitement.FES', ['statusFESVehicleDynamicSwitchHMI', 'controlFESDriveStrategy'], [], (f, v) => {
+            if (!v || typeof v !== 'object') return;
+            if (f === 'controlFESDriveStrategy') this.liveStructs['fes.controlFESDriveStrategy'] = v;
+            if (f === 'statusFESVehicleDynamicSwitchHMI' && v.actualValueModeDrivingExperience !== undefined) {
+                const dm = decodeFesDriveMode(v.actualValueModeDrivingExperience);
+                if (dm && dm !== this.state.driveMode) this.patchState({ driveMode: dm });
+            }
+        });
+        addBinding('sp18DrivingExcitement', 'de.bmw.infotainment.drivingexcitement.DrivingExcitement', ['controlFESDriveStrategy'], [], (f, v) => {
+            if (v && typeof v === 'object') this.liveStructs['sp18DrivingExcitement.controlFESDriveStrategy'] = v;
+        });
+        addBinding('parkCam', 'de.bmw.dass.parking.parkmenu.userinteraction.UserInteractionParkmenu', ['selectedCamera'], ['hmiSelectCamera', 'requestParkingClosedown']);
 
         addBinding('climateMaster', 'de.bmw.infotainment.climate.climatemaster.ClimateMaster', [], [
             'requestTemperature', 'requestDeltaTemperature', 'requestAirBlowLevel', 'requestAirCondMaxAC',
@@ -868,6 +1192,7 @@ class CarController {
         addBinding('mediaAa', 'de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer', ['playerState'], ['sendButtonEvent'], onPlayerState('mediaAa'), 'AndroidAutoProjected');
         addBinding('mediaPlayer', 'de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer', ['playerState'], ['sendButtonEvent'], onPlayerState('mediaPlayer'), 'OapGenericMedia');
         addBinding('mediaOverlay', 'de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer', ['playerState'], ['playFile', 'sendButtonEvent'], null, 'OapGenericOverlay');
+        this._extraMediaKeys = [];
 
         // Single-pass Franca generation
         const mergedProxies = {};
@@ -915,6 +1240,18 @@ class CarController {
         }
         this.db = { datatypes: db.datatypes, interfaces: slimInterfaces };
         db = null;
+
+        const mpCfg = allGenerated['de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer'];
+        if (mpCfg && mpCfg.instances) {
+            const knownMp = { CarPlayMedia: true, ExternalDeviceBtA: true, AndroidAutoProjected: true, OapGenericMedia: true, OapGenericOverlay: true };
+            const extraInsts = Object.keys(mpCfg.instances).filter((id) => !knownMp[id] && /^(InternalMedia|Tuner|UsbMedia|ActiveMedia|Entertainment)/i.test(id)).slice(0, 2);
+            extraInsts.forEach((instId, idx) => {
+                const k = 'mediaExtra' + idx;
+                this._extraMediaKeys.push(k);
+                addBinding(k, 'de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer', ['playerState'], ['sendButtonEvent'], onPlayerState(k), instId);
+                bindings[bindings.length - 1].resolvedAttrs = { playerState: 'rs' };
+            });
+        }
 
         for (let i = 0; i < bindings.length; i++) {
             const b = bindings[i];
@@ -994,6 +1331,14 @@ class CarController {
                     changes.push(on ? 'bật điều hoà' : 'tắt điều hoà');
                 }
 
+                if (args.auto !== undefined) {
+                    const on = !!args.auto;
+                    if (opZone === 1 || opZone === 0) sp18Front.operationAutoDR = on ? 'EIN' : 'AUS';
+                    if (opZone === 2 || opZone === 0) sp18Front.operationAutoPS = on ? 'EIN' : 'AUS';
+                    frontTouched = true;
+                    changes.push(on ? 'bật điều hoà tự động' : 'tắt chế độ tự động');
+                }
+
                 if (args.maxAc !== undefined) {
                     const on = !!args.maxAc;
                     sp18Front.operationMaximumAirCondition = on ? 'EIN' : 'AUS';
@@ -1017,9 +1362,29 @@ class CarController {
                     changes.push(on ? 'bật sấy kính chắn gió' : 'tắt sấy kính chắn gió');
                 }
 
+                if (args.rearDefrost !== undefined) {
+                    const on = !!args.rearDefrost;
+                    const enumCandidates = on ? ['EIN', 'AN', 'AKTIV', 'ACTIVE'] : ['AUS', 'INAKTIV', 'OFF'];
+                    sp18Front._aliases = (sp18Front._aliases || []).concat([{
+                        names: ['operationRearWindowHeating', 'operationHeckscheibenheizung', 'operationDefrostRear'],
+                        value: enumCandidates,
+                    }]);
+                    sp18Spec._aliases = (sp18Spec._aliases || []).concat([{
+                        names: ['operationRearWindowHeating', 'operationHeckscheibenheizung', 'operationDefrostRear'],
+                        value: enumCandidates,
+                    }]);
+                    frontTouched = true;
+                    specTouched = true;
+                    changes.push(on ? 'bật sấy kính sau' : 'tắt sấy kính sau');
+                }
+
                 if (args.tempC !== undefined) {
                     const tVal = snapBmwIhkaTempC(args.tempC);
                     const rawByte = encodeSp18TempByte(tVal, this.observedTempRaw);
+                    if (!this.state.climate.on) {
+                        sp18Front.operationOnDR = 'EIN';
+                        sp18Front.operationOnPS = 'EIN';
+                    }
                     if (opZone === 0) {
                         sp18Front.operationTemperatureTargetDR = rawByte;
                         sp18Front.operationTemperatureTargetPS = rawByte;
@@ -1042,6 +1407,10 @@ class CarController {
                     args._resolvedTempC = tVal;
                 } else if (args.deltaTempC !== undefined) {
                     const d = Number(args.deltaTempC) || 0;
+                    if (!this.state.climate.on) {
+                        sp18Front.operationOnDR = 'EIN';
+                        sp18Front.operationOnPS = 'EIN';
+                    }
                     if (opZone === 0) {
                         const nextD = snapBmwIhkaTempC(this.state.climate.tempDriverC + d);
                         const nextP = snapBmwIhkaTempC(this.state.climate.tempPassengerC + d);
@@ -1069,24 +1438,28 @@ class CarController {
                     if (r21.ok) busOk = true;
                 }
 
-                if (args.fanLevel !== undefined) {
-                    const lv = Math.max(1, Math.min(5, Math.round(Number(args.fanLevel) || 2)));
+                const resolvedFan = args.fanLevel !== undefined
+                    ? Math.max(1, Math.min(5, Math.round(Number(args.fanLevel) || 2)))
+                    : (args.deltaFan !== undefined
+                        ? Math.max(1, Math.min(5, Math.round((this.state.climate.fanLevel || 2) + Number(args.deltaFan || 0))))
+                        : undefined);
+                if (resolvedFan !== undefined) {
                     if (opZone === 1 || opZone === 0) {
-                        sp18Front.operationIntensityDR = 'KLIMASTIL_' + lv;
-                        sp18Front.operationManualBlowerLevelDR = 'STUFE_' + lv;
+                        sp18Front.operationIntensityDR = 'KLIMASTIL_' + resolvedFan;
+                        sp18Front.operationManualBlowerLevelDR = 'STUFE_' + resolvedFan;
                     }
                     if (opZone === 2 || opZone === 0) {
-                        sp18Front.operationIntensityPS = 'KLIMASTIL_' + lv;
-                        sp18Front.operationManualBlowerLevelPS = 'STUFE_' + lv;
+                        sp18Front.operationIntensityPS = 'KLIMASTIL_' + resolvedFan;
+                        sp18Front.operationManualBlowerLevelPS = 'STUFE_' + resolvedFan;
                     }
                     frontTouched = true;
                     const r21 = await this.callMethodIfAvailable('climateMaster', 'requestAirBlowLevel', {
                         clientGroupId: 0,
-                        airBlowLevel: [{ configuredManLevel: lv, gradientIntensity: 0, operationZone: opZone === 2 ? 2 : 1, saveLUM: true }],
+                        airBlowLevel: [{ configuredManLevel: resolvedFan, gradientIntensity: 0, operationZone: opZone === 2 ? 2 : 1, saveLUM: true }],
                     });
                     if (r21.ok) busOk = true;
-                    args._resolvedFan = lv;
-                    changes.push('mức gió ' + lv);
+                    args._resolvedFan = resolvedFan;
+                    changes.push('mức gió ' + resolvedFan);
                 }
 
                 if (args.freshAir !== undefined) {
@@ -1108,16 +1481,17 @@ class CarController {
                 }
 
                 if (frontTouched) {
-                    const r18 = await this.setFieldIfAvailable('sp18Climate2', 'operationAirConditioningFront', sp18Front);
+                    const r18 = await this.setStructFieldMerged('sp18Climate2', 'operationAirConditioningFront', sp18Front, { mode: 'command' });
                     if (r18.ok) busOk = true;
                 }
                 if (specTouched) {
-                    const rSpec = await this.setFieldIfAvailable('sp18Climate1', 'acSpecialFunction', sp18Spec);
+                    const rSpec = await this.setStructFieldMerged('sp18Climate1', 'acSpecialFunction', sp18Spec, { mode: 'command' });
                     if (rSpec.ok) busOk = true;
                 }
 
                 if (busOk) {
                     if (args.systemOn !== undefined) this.state.climate.on = !!args.systemOn;
+                    if (args.auto !== undefined) this.state.climate.auto = !!args.auto;
                     if (args.maxAc !== undefined) {
                         this.state.climate.maxAc = !!args.maxAc;
                         if (args.maxAc) {
@@ -1128,13 +1502,20 @@ class CarController {
                         }
                     }
                     if (args.defrost !== undefined) this.state.climate.defrost = !!args.defrost;
+                    if (args.rearDefrost !== undefined) this.state.climate.rearDefrost = !!args.rearDefrost;
                     if (args._resolvedTempC !== undefined) {
                         this.state.climate.on = true;
                         if (opZone === 0 || opZone === 1) this.state.climate.tempDriverC = args._resolvedTempC;
                         if (opZone === 0 || opZone === 2) this.state.climate.tempPassengerC = args._resolvedTempC;
                     }
-                    if (args._resolvedTempDriverC !== undefined) this.state.climate.tempDriverC = args._resolvedTempDriverC;
-                    if (args._resolvedTempPassengerC !== undefined) this.state.climate.tempPassengerC = args._resolvedTempPassengerC;
+                    if (args._resolvedTempDriverC !== undefined) {
+                        this.state.climate.on = true;
+                        this.state.climate.tempDriverC = args._resolvedTempDriverC;
+                    }
+                    if (args._resolvedTempPassengerC !== undefined) {
+                        this.state.climate.on = true;
+                        this.state.climate.tempPassengerC = args._resolvedTempPassengerC;
+                    }
                     if (args._resolvedFan !== undefined) this.state.climate.fanLevel = args._resolvedFan;
                     if (args.freshAir !== undefined) this.state.climate.freshAir = !!args.freshAir;
                     if (args.sync !== undefined) this.state.climate.sync = !!args.sync;
@@ -1173,36 +1554,53 @@ class CarController {
                 const okNotes = [];
                 const failNotes = [];
 
-                if (args.heatingLevel !== undefined || args.coolingLevel !== undefined) {
-                    const hLv = args.heatingLevel !== undefined ? Math.max(0, Math.min(3, Math.round(Number(args.heatingLevel) || 0))) : 255;
-                    const cLv = args.coolingLevel !== undefined ? Math.max(0, Math.min(3, Math.round(Number(args.coolingLevel) || 0))) : 255;
+                const curHeat = side === 'passenger' ? (this.state.climate.seatHeatPassenger || 0) : (this.state.climate.seatHeatDriver || 0);
+                const curCool = side === 'passenger' ? (this.state.climate.seatCoolPassenger || 0) : (this.state.climate.seatCoolDriver || 0);
+                const resolvedHeat = args.heatingLevel !== undefined
+                    ? Math.max(0, Math.min(3, Math.round(Number(args.heatingLevel) || 0)))
+                    : (args.deltaHeat !== undefined ? Math.max(0, Math.min(3, curHeat + Number(args.deltaHeat || 0))) : 255);
+                const resolvedCool = args.coolingLevel !== undefined
+                    ? Math.max(0, Math.min(3, Math.round(Number(args.coolingLevel) || 0)))
+                    : (args.deltaCool !== undefined ? Math.max(0, Math.min(3, curCool + Number(args.deltaCool || 0))) : 255);
+
+                if (resolvedHeat !== 255 || resolvedCool !== 255) {
+                    const hLv = resolvedHeat;
+                    const cLv = resolvedCool;
                     const sp18Seats = {};
                     let seatOk = !this.state.liveCar;
 
                     if (side === 'driver' || side === 'both') {
                         if (hLv !== 255) sp18Seats.oPFunctionStageSeatHeaterAICDriver = 'STUFE_' + hLv;
                         if (cLv !== 255) sp18Seats.oPFunctionStageSeatClimateAICDriver = 'STUFE_' + cLv;
-                        const rDr = await this.setFieldIfAvailable('sp18Climate1', 'seatAutoClimateDR', {
-                            operationSeatHeaterStageDRS: hLv !== 255 ? ('STUFE_' + hLv) : 'SIGNAL_UNGUELTIG',
-                            operationSeatHeaterActivationDRS: hLv !== 255 ? (hLv > 0 ? 'SITZHEIZUNGSFUNKTION_AN' : 'SITZHEIZUNGSFUNKTION_AUS') : 'SIGNAL_UNGUELTIG',
-                            operationSeatVentilationStageDRS: cLv !== 255 ? ('STUFE_' + cLv) : 'SIGNAL_UNGUELTIG',
-                            operationSeatVentilationActivationDRS: cLv !== 255 ? (cLv > 0 ? 'SITZLUEFTUNGSFUNKTION_AN' : 'SITZLUEFTUNGSFUNKTION_AUS') : 'SIGNAL_UNGUELTIG',
-                        });
+                        const drPatch = {};
+                        if (hLv !== 255) {
+                            drPatch.operationSeatHeaterStageDRS = 'STUFE_' + hLv;
+                            drPatch.operationSeatHeaterActivationDRS = hLv > 0 ? 'SITZHEIZUNGSFUNKTION_AN' : 'SITZHEIZUNGSFUNKTION_AUS';
+                        }
+                        if (cLv !== 255) {
+                            drPatch.operationSeatVentilationStageDRS = 'STUFE_' + cLv;
+                            drPatch.operationSeatVentilationActivationDRS = cLv > 0 ? 'SITZLUEFTUNGSFUNKTION_AN' : 'SITZLUEFTUNGSFUNKTION_AUS';
+                        }
+                        const rDr = await this.setStructFieldMerged('sp18Climate1', 'seatAutoClimateDR', drPatch, { mode: 'command' });
                         if (rDr.ok) seatOk = true;
                     }
                     if (side === 'passenger' || side === 'both') {
                         if (hLv !== 255) sp18Seats.oPFunctionStageSeatHeaterAICPassenger = 'STUFE_' + hLv;
                         if (cLv !== 255) sp18Seats.oPFunctionStageSeatClimateAICPassenger = 'STUFE_' + cLv;
-                        const rPs = await this.setFieldIfAvailable('sp18Climate1', 'seatAutoClimatePS', {
-                            operationSeatHeaterStagePSS: hLv !== 255 ? ('STUFE_' + hLv) : 'SIGNAL_UNGUELTIG',
-                            operationSeatHeaterActivationPSS: hLv !== 255 ? (hLv > 0 ? 'SITZHEIZUNGSFUNKTION_AN' : 'SITZHEIZUNGSFUNKTION_AUS') : 'SIGNAL_UNGUELTIG',
-                            operationSeatVentilationStagePSS: cLv !== 255 ? ('STUFE_' + cLv) : 'SIGNAL_UNGUELTIG',
-                            operationSeatVentilationActivationPSS: cLv !== 255 ? (cLv > 0 ? 'SITZLUEFTUNGSFUNKTION_AN' : 'SITZLUEFTUNGSFUNKTION_AUS') : 'SIGNAL_UNGUELTIG',
-                        });
+                        const psPatch = {};
+                        if (hLv !== 255) {
+                            psPatch.operationSeatHeaterStagePSS = 'STUFE_' + hLv;
+                            psPatch.operationSeatHeaterActivationPSS = hLv > 0 ? 'SITZHEIZUNGSFUNKTION_AN' : 'SITZHEIZUNGSFUNKTION_AUS';
+                        }
+                        if (cLv !== 255) {
+                            psPatch.operationSeatVentilationStagePSS = 'STUFE_' + cLv;
+                            psPatch.operationSeatVentilationActivationPSS = cLv > 0 ? 'SITZLUEFTUNGSFUNKTION_AN' : 'SITZLUEFTUNGSFUNKTION_AUS';
+                        }
+                        const rPs = await this.setStructFieldMerged('sp18Climate1', 'seatAutoClimatePS', psPatch, { mode: 'command' });
                         if (rPs.ok) seatOk = true;
                     }
                     if (Object.keys(sp18Seats).length > 0) {
-                        const rSt = await this.setFieldIfAvailable('sp18Climate2', 'operationStratificationSeatHeating', sp18Seats);
+                        const rSt = await this.setStructFieldMerged('sp18Climate2', 'operationStratificationSeatHeating', sp18Seats, { mode: 'command' });
                         if (rSt.ok) seatOk = true;
                     }
                     if (hLv !== 255) {
@@ -1235,19 +1633,19 @@ class CarController {
                     const on = !!args.massage;
                     let mOk = !this.state.liveCar;
                     if (side === 'driver' || side === 'both') {
-                        const r = await this.setFieldIfAvailable('sp18Comfort2', 'seatMassageFL', {
+                        const r = await this.setStructFieldMerged('sp18Comfort2', 'seatMassageFL', {
                             operationMassageFLH: on ? 'MASSAGE_ACTIVE' : 'MASSAGE_INACTIVE',
                             operationPneumaticSeatFLHIntensity: 'STUFE_2',
                             operationPneumaticSeatFLHProgram: 'PROGRAMM_1',
-                        });
+                        }, { mode: 'command' });
                         if (!this.state.liveCar || r.ok) { this.state.climate.massageDriver = on; mOk = true; }
                     }
                     if (side === 'passenger' || side === 'both') {
-                        const r = await this.setFieldIfAvailable('sp18Comfort2', 'seatMassageFR', {
+                        const r = await this.setStructFieldMerged('sp18Comfort2', 'seatMassageFR', {
                             operationMassageFRH: on ? 'MASSAGE_ACTIVE' : 'MASSAGE_INACTIVE',
                             operationPneumaticSeatFRHIntensity: 'STUFE_2',
                             operationPneumaticSeatFRHProgram: 'PROGRAMM_1',
-                        });
+                        }, { mode: 'command' });
                         if (!this.state.liveCar || r.ok) { this.state.climate.massagePassenger = on; mOk = true; }
                     }
                     if (mOk) okNotes.push((on ? 'bật massage ' : 'tắt massage ') + label);
@@ -1285,15 +1683,16 @@ class CarController {
                     comfortPatch.on = !!args.on;
                     touched = true;
                 }
-                if (args.brightness !== undefined) {
-                    const b = Math.max(10, Math.min(100, Math.round(Number(args.brightness))));
-                    sp18Amb.controlBrightnessValueBrightnessOffsetAmbientePanoramicRoofInteriorLighting = b;
-                    comfortPatch.bright = b;
-                    args._resolvedBright = b;
+                const resolvedBright = args.brightness !== undefined
+                    ? Math.max(10, Math.min(100, Math.round(Number(args.brightness))))
+                    : (args.deltaBrightness !== undefined
+                        ? Math.max(10, Math.min(100, Math.round(((this.state.ambient && this.state.ambient.brightness) || 70) + Number(args.deltaBrightness || 0))))
+                        : undefined);
+                if (resolvedBright !== undefined) {
+                    sp18Amb.controlBrightnessValueBrightnessOffsetAmbientePanoramicRoofInteriorLighting = resolvedBright;
+                    comfortPatch.bright = resolvedBright;
+                    args._resolvedBright = resolvedBright;
                     touched = true;
-                } else if (this.state.ambient && typeof this.state.ambient.brightness === 'number') {
-                    // Preserve active brightness so coerceByDataRef never zeroes it out on color-only changes
-                    sp18Amb.controlBrightnessValueBrightnessOffsetAmbientePanoramicRoofInteriorLighting = Math.max(10, Math.min(100, Math.round(this.state.ambient.brightness)));
                 }
                 const col = args.color ? resolveAmbientColor(args.color) : null;
                 if (col) {
@@ -1310,7 +1709,7 @@ class CarController {
 
                 if (!touched) return { ok: false, summaryVi: 'Chưa rõ màu hoặc độ sáng đèn viền cần chỉnh.' };
 
-                const r18 = await this.setFieldIfAvailable('sp18Ambient', 'ambientLightInteriorColour', sp18Amb);
+                const r18 = await this.setStructFieldMerged('sp18Ambient', 'ambientLightInteriorColour', sp18Amb, { mode: 'rmw' });
                 if (r18.ok) hwOk = true;
                 const rc = await sendOptionalComfortRgb(this.opts.comfortSock, { op: 'ambient', settings: comfortPatch });
                 if (rc.ok && (!col || col.customRgbOnly || !this.state.liveCar)) hwOk = true;
@@ -1341,12 +1740,14 @@ class CarController {
                 const act = String(args.action || 'volume').toLowerCase();
                 let anyOk = !this.state.liveCar;
 
-                if (act === 'volume_up' || act === 'volume_down' || args.volumePercent !== undefined) {
+                if (act === 'volume_up' || act === 'volume_down' || args.volumePercent !== undefined || args.deltaPercent !== undefined) {
                     let targetVol = args.volumePercent;
                     if (targetVol === undefined) {
-                        await this.getLiveMainSinkInfo();
-                        const delta = act === 'volume_up' ? 8 : -8;
-                        targetVol = Math.max(0, Math.min(100, this.state.media.volumePercent + delta));
+                        await this.getLiveMainSinkInfo(900);
+                        const delta = args.deltaPercent !== undefined
+                            ? Number(args.deltaPercent)
+                            : (act === 'volume_up' ? 8 : -8);
+                        targetVol = Math.max(0, Math.min(100, Math.round(this.state.media.volumePercent + delta)));
                     } else {
                         targetVol = Math.max(0, Math.min(100, Math.round(Number(targetVol))));
                     }
@@ -1380,11 +1781,23 @@ class CarController {
                 }
 
                 const btnEnum = MEDIA_BTN_ENUM[act] || 'PLAY';
-                const players = ['mediaCarPlay', 'mediaBtA', 'mediaAa', 'mediaPlayer'];
-                for (let i = 0; i < players.length; i++) {
-                    const rp = await this.callMethodIfAvailable(players[i], 'sendButtonEvent', { button: btnEnum, action: 'PRESS' });
-                    await this.callMethodIfAvailable(players[i], 'sendButtonEvent', { button: btnEnum, action: 'RELEASE' });
-                    if (rp.ok) anyOk = true;
+                const allPlayers = ['mediaCarPlay', 'mediaBtA', 'mediaAa', 'mediaPlayer'].concat(this._extraMediaKeys || []);
+                const activePlayers = allPlayers.filter((k) => {
+                    const st = String(this._playerStates[k] || '').toUpperCase();
+                    return st && st.indexOf('PLAY') >= 0 && st.indexOf('PAUSE') < 0 && st.indexOf('STOP') < 0;
+                });
+                const targetLists = activePlayers.length ? [activePlayers, allPlayers.filter((k) => activePlayers.indexOf(k) < 0)] : [allPlayers];
+                for (let li = 0; li < targetLists.length; li++) {
+                    const players = targetLists[li];
+                    for (let i = 0; i < players.length; i++) {
+                        const rp = await this.callMethodIfAvailable(players[i], 'sendButtonEvent', { button: btnEnum, action: 'PRESS' });
+                        if (rp.ok) {
+                            await new Promise((r) => setTimeout(r, 35));
+                            await this.callMethodIfAvailable(players[i], 'sendButtonEvent', { button: btnEnum, action: 'RELEASE' });
+                            anyOk = true;
+                        }
+                    }
+                    if (anyOk && this.state.liveCar) break;
                 }
                 if (anyOk) {
                     this.state.media.playing = (act !== 'pause' && act !== 'stop');
@@ -1408,25 +1821,47 @@ class CarController {
                 const action = String(args.action || 'vent').toLowerCase();
                 let anyOk = !this.state.liveCar;
 
+                if (target === 'sunblinds') {
+                    const open = action !== 'close';
+                    const r18 = await this.setStructFieldMerged('sp18RoofSys', 'controlRoofSystem', {
+                        controlFrontESH2: open ? 'PANORAMA_OPEN' : 'POSITION',
+                        controlFrontESH1: open ? 100 : 0,
+                    }, { mode: 'rmw' });
+                    const r21 = await this.callMethodIfAvailable('sunBlinds', open ? 'openSideAndRearBlinds' : 'closeSideAndRearBlinds', { displaySource: 6 });
+                    if (r18.ok || r21.ok) anyOk = true;
+                    if (anyOk) {
+                        this.state.blindsOpen = open;
+                        this.emitState();
+                    }
+                    return {
+                        ok: anyOk,
+                        summaryVi: anyOk ? (open ? 'Đã mở rèm che nắng' : 'Đã đóng rèm che nắng') : 'Xe không hỗ trợ rèm che nắng điện qua màn hình.',
+                    };
+                }
+
                 if (target === 'sunroof' || target === 'sunshade') {
                     if (target === 'sunshade') {
                         const open = action !== 'close';
-                        const rShade = await this.setFieldIfAvailable('sp18RoofSys', 'controlRoofSystem', {
+                        const rShade = await this.setStructFieldMerged('sp18RoofSys', 'controlRoofSystem', {
                             controlFrontESH2: open ? 'PANORAMA_OPEN' : 'POSITION',
                             controlFrontESH1: open ? 100 : 0,
-                        });
+                        }, { mode: 'rmw' });
                         if (rShade.ok) anyOk = true;
+                        if (anyOk) {
+                            this.state.blindsOpen = open;
+                            this.emitState();
+                        }
                         return {
                             ok: anyOk,
                             summaryVi: anyOk ? (open ? 'Đã mở rèm cửa sổ trời' : 'Đã đóng rèm cửa sổ trời') : 'Xe không hỗ trợ điều khiển rèm trần qua màn hình.',
                         };
                     }
                     const shdEnum = action === 'open' ? 'MAUT_AUF__S__AUF_2' : (action === 'vent' || action === 'tilt' ? 'HEBEN' : 'MAUT_ZU__S__ZU_2');
-                    const r1 = await this.setFieldIfAvailable('sp18SunRoof', 'operationSHDMDS', { operationSwitchSHDMDS: shdEnum });
-                    const r2 = await this.setFieldIfAvailable('sp18RoofSys', 'controlRoofSystem', {
+                    const r1 = await this.setStructFieldMerged('sp18SunRoof', 'operationSHDMDS', { operationSwitchSHDMDS: shdEnum }, { mode: 'command' });
+                    const r2 = await this.setStructFieldMerged('sp18RoofSys', 'controlRoofSystem', {
                         controlSHD2: action === 'open' ? 'KOMFORT_POSITION' : (action === 'vent' || action === 'tilt' ? 'TILT_POSITION' : 'POSITION'),
                         controlSHD1: action === 'open' ? 100 : (action === 'vent' || action === 'tilt' ? 20 : 0),
-                    });
+                    }, { mode: 'rmw' });
                     if (r1.ok || r2.ok) anyOk = true;
                     if (anyOk) {
                         this.state.sunroof = action === 'open' ? 'open' : (action === 'close' ? 'closed' : 'tilt');
@@ -1440,8 +1875,10 @@ class CarController {
                     };
                 }
 
-                // Safety cap: while driving > 50 km/h, limit full-open request to safe 20% vent
-                let pct = action === 'close' ? 0 : (action === 'vent' ? 20 : 100);
+                // Safety cap: while driving > 50 km/h, limit open request to safe 20% vent
+                let pct = args.percent !== undefined
+                    ? Math.max(0, Math.min(100, Math.round(Number(args.percent))))
+                    : (action === 'close' ? 0 : (action === 'vent' ? 20 : 100));
                 let capped = false;
                 if (pct > 25 && this.state.speedKmh > 50) {
                     pct = 20;
@@ -1450,8 +1887,9 @@ class CarController {
 
                 const keys = (target === 'driver' || target === 'fl') ? ['fl']
                     : (target === 'passenger' || target === 'fr') ? ['fr']
-                        : (target === 'rear') ? ['rl', 'rr']
-                            : ['fl', 'fr', 'rl', 'rr'];
+                        : (target === 'front') ? ['fl', 'fr']
+                            : (target === 'rear') ? ['rl', 'rr']
+                                : ['fl', 'fr', 'rl', 'rr'];
 
                 // On BMW G30 SP18, `WindowLifter.moveWindow` executes on BDC immediately while the reply
                 // either times out after full glass travel OR throws `windowPosition: Enum value N not found`
@@ -1481,7 +1919,9 @@ class CarController {
                     for (let j = 0; j < keys.length; j++) this.state.windows[keys[j]] = pct;
                     this.emitState();
                 }
-                const targetLabel = keys.length === 4 ? '4 kính cửa' : (target === 'passenger' ? 'kính ghế phụ' : (target === 'rear' ? '2 kính sau' : 'kính ghế tài'));
+                const targetLabel = keys.length === 4 ? '4 kính cửa'
+                    : (target === 'front' ? '2 kính trước'
+                        : (target === 'passenger' ? 'kính ghế phụ' : (target === 'rear' ? '2 kính sau' : 'kính ghế tài')));
                 return {
                     ok: anyOk,
                     summaryVi: anyOk
@@ -1490,23 +1930,267 @@ class CarController {
                 };
             }
 
+            case 'set_drive_mode': {
+                const mode = args.mode ? String(args.mode).toLowerCase() : '';
+                const exhaust = args.exhaust ? String(args.exhaust).toLowerCase() : '';
+                const patch = {};
+                const notes = [];
+                if (mode) {
+                    const modeCandidates = mode === 'sport'
+                        ? ['SPORT', 'SPORT_MODUS', 'FES_SPORT']
+                        : (mode === 'eco'
+                            ? ['ECO_PRO', 'ECO', 'FES_ECO_PRO']
+                            : (mode === 'adaptive' ? ['ADAPTIVE', 'FES_ADAPTIVE'] : ['COMFORT', 'COMFORT_MODUS', 'FES_COMFORT']));
+                    patch._aliases = (patch._aliases || []).concat([{
+                        names: ['operationFESMode', 'operationDrivingExperienceSwitch', 'modeDrivingExperience', 'controlFESMode'],
+                        value: modeCandidates,
+                    }]);
+                    notes.push('chế độ lái ' + (mode === 'eco' ? 'Eco Pro' : mode.charAt(0).toUpperCase() + mode.slice(1)));
+                }
+                if (exhaust) {
+                    const soundEnum = exhaust === 'open' ? 'MOTORSOUND_SPORTLICH'
+                        : (exhaust === 'close' ? 'MOTORSOUND_ZURUECKHALTEND' : 'MOTORSOUND_FES_ABHAENGIG');
+                    patch.operationAdjustEngineSoundVehicle = soundEnum;
+                    notes.push(exhaust === 'open' ? 'mở van bô thể thao' : (exhaust === 'close' ? 'đóng van bô êm' : 'van bô zin'));
+                }
+                if (!notes.length) return { ok: false, summaryVi: 'Chưa rõ chế độ lái hoặc van bô cần chuyển.' };
+                const rFes = await this.setStructFieldMerged('fes', 'controlFESDriveStrategy', patch, { mode: 'rmw' });
+                const rSp18 = rFes.ok ? rFes : await this.setStructFieldMerged('sp18DrivingExcitement', 'controlFESDriveStrategy', patch, { mode: 'rmw' });
+                const ok = !this.state.liveCar || rSp18.ok;
+                if (ok) {
+                    if (mode) this.state.driveMode = mode;
+                    if (exhaust) this.state.exhaustMode = exhaust;
+                    this.emitState();
+                }
+                return {
+                    ok,
+                    summaryVi: ok
+                        ? ('Đã chuyển ' + notes.join(' · '))
+                        : 'Chế độ lái / van bô trên BMW G30 dùng nút vật lý cạnh cần số.',
+                };
+            }
+
+            case 'control_camera': {
+                const view = String(args.view || '360').toLowerCase();
+                const camId = view === 'rear' ? 2 : (view === 'front' ? 3 : 1);
+                const rc = view === 'off'
+                    ? await this.callMethodIfAvailable('parkCam', 'requestParkingClosedown', {})
+                    : await this.callMethodIfAvailable('parkCam', 'hmiSelectCamera', { camera: camId });
+                const ok = !this.state.liveCar || rc.ok;
+                if (ok) {
+                    this.state.cameraView = view;
+                    this.emitState();
+                }
+                return {
+                    ok,
+                    summaryVi: ok
+                        ? (view === 'off' ? 'Đã đóng camera xe' : ('Đã bật camera ' + view.toUpperCase()))
+                        : 'Camera 360 trên BMW iDrive 7 kích hoạt qua nút Park (P) cạnh cần số hoặc số lùi R.',
+                };
+            }
+
+            case 'control_interior_lights': {
+                const on = args.on !== undefined ? !!args.on : true;
+                const tgt = String(args.target || 'driver').toLowerCase();
+                const pos = tgt === 'passenger' ? 2 : (tgt === 'rear' ? 3 : 1);
+                const rf = on
+                    ? await this.callMethodIfAvailable('flexLight', 'setReadingLight', { position: pos, enable: true })
+                    : await this.callMethodIfAvailable('flexLight', 'deactivateAllReadingLights', {});
+                const ok = !this.state.liveCar || rf.ok;
+                if (ok) {
+                    this.state.interiorLightOn = on;
+                    this.emitState();
+                }
+                return {
+                    ok,
+                    summaryVi: ok
+                        ? (on ? 'Đã bật đèn đọc sách trần xe' : 'Đã tắt đèn đọc sách trần xe')
+                        : 'Đèn đọc sách trên BMW G30 bật/tắt bằng nút vật lý trên cụm trần xe.',
+                };
+            }
+
+            case 'control_body': {
+                const action = String(args.action || '').toLowerCase();
+                if ((action === 'unlock' || action === 'open_trunk') && (this.state.speedKmh > 1 || (this.state.gear && this.state.gear !== 'P'))) {
+                    return {
+                        ok: false,
+                        summaryVi: 'Vì an toàn, chỉ mở chốt cửa hoặc mở cốp khi xe đã dừng hẳn và về số P.',
+                    };
+                }
+                if ((action === 'fold_mirrors' || action === 'unfold_mirrors') && this.state.speedKmh > 15) {
+                    return {
+                        ok: false,
+                        summaryVi: 'Chỉ gập/mở gương khi xe chạy chậm dưới 15 km/h.',
+                    };
+                }
+                if (action === 'lock' || action === 'unlock') {
+                    const wantLock = action === 'lock';
+                    const r21 = await this.callMethodIfAvailable('locks', wantLock ? 'requestLock' : 'requestUnlock', { requesterID: 3 });
+                    const rGw = await this.setFieldIfAvailable('sp18LockGw', 'requestCentralLockingSystem', {
+                        idFunctionCentralLockingSystemRequest: 2,
+                        centralLockingSystemRequest: wantLock ? 2 : 1,
+                        requestCentralLockingSystemID: (++this.lockSeq),
+                    });
+                    const rV2 = await this.setFieldIfAvailable('vehicle2', 'remoteControlDoor', {
+                        requestZVRemoteServiceDoor: 'GESAMTES_FAHRZEUG__HECKKLAPPE_UND_ALLE_TUEREN',
+                        requestZVRemoteServiceControl: wantLock ? 'VERRIEGELN' : 'ENTRIEGELN',
+                    });
+                    let verified = !this.state.liveCar || r21.ok || rGw.ok;
+                    if (this.state.liveCar && !verified && rV2.ok && (await this.isProxyAvailable('vehicle2'))) {
+                        await new Promise((r) => setTimeout(r, 700));
+                        try {
+                            const zv = await this.nativeTick(() => this.proxies.vehicle2.getValue('statusZVStatus', 1200));
+                            if (zv && typeof zv.statusCentralLockingSystem === 'number') {
+                                const lockedNow = (zv.statusCentralLockingSystem === 2 || zv.statusCentralLockingSystem === 3);
+                                this.state.doorsLocked = lockedNow;
+                                verified = (lockedNow === wantLock);
+                            }
+                        } catch (e) {}
+                    }
+                    if (verified) {
+                        this.state.doorsLocked = wantLock;
+                        this.emitState();
+                    }
+                    return {
+                        ok: verified,
+                        summaryVi: verified
+                            ? (wantLock ? 'Đã khóa toàn bộ cửa xe' : 'Đã mở chốt cửa xe')
+                            : 'Chốt cửa trên BMW G30 dùng nút vật lý trên cánh cửa hoặc chìa khóa khi xe đang nổ máy.',
+                    };
+                }
+                if (action === 'open_trunk') {
+                    const r21 = await this.callMethodIfAvailable('locks', 'requestOpenBootlid', { requesterID: 3 });
+                    const rV2 = await this.setFieldIfAvailable('vehicle2', 'remoteControlDoor', {
+                        requestZVRemoteServiceDoor: 'HECKKLAPPE',
+                        requestZVRemoteServiceControl: 'OEFFNEN',
+                    });
+                    let verified = !this.state.liveCar || r21.ok;
+                    if (this.state.liveCar && !verified && rV2.ok && (await this.isProxyAvailable('vehicle2'))) {
+                        await new Promise((r) => setTimeout(r, 700));
+                        try {
+                            const zv = await this.nativeTick(() => this.proxies.vehicle2.getValue('statusZVStatus', 1200));
+                            if (zv && (zv.statusContactBootLid === 1 || zv.statusContactBootLid === 'HK_IST_OFFEN')) verified = true;
+                        } catch (e) {}
+                    }
+                    if (verified) {
+                        this.state.trunkOpen = true;
+                        this.emitState();
+                    }
+                    return {
+                        ok: verified,
+                        summaryVi: verified
+                            ? 'Đã mở cốp sau'
+                            : 'Mở/đóng cốp trên BMW G30 dùng nút vật lý bên cửa tài hoặc chìa khóa.',
+                    };
+                }
+                if (action === 'fold_mirrors' || action === 'unfold_mirrors') {
+                    const fold = action === 'fold_mirrors';
+                    const rm = await this.callMethodIfAvailable('mirrors', 'requestExtMirrorFolding', {
+                        consumerID: 16,
+                        priorityGroup: 6,
+                        targetFoldingStatus: fold,
+                    });
+                    const ok = !this.state.liveCar || rm.ok;
+                    if (ok) {
+                        this.state.mirrorsFolded = fold;
+                        this.emitState();
+                    }
+                    return {
+                        ok,
+                        summaryVi: ok
+                            ? (fold ? 'Đã gập gương chiếu hậu' : 'Đã mở gương chiếu hậu')
+                            : 'Gập/mở gương chiếu hậu trên BMW G30 dùng nút vật lý trên cụm cửa tài.',
+                    };
+                }
+                return { ok: false, summaryVi: 'Chưa rõ thao tác cửa/cốp/gương.' };
+            }
+
+            case 'run_scene': {
+                const scene = String(args.scene || 'chill').toLowerCase();
+                const steps = scene === 'cool_down'
+                    ? [
+                        { name: 'set_climate', args: { maxAc: true } },
+                        { name: 'set_seat_comfort', args: { seat: 'both', coolingLevel: 3 } },
+                        { name: 'set_ambient_light', args: { color: 'cyan', brightness: 85 } },
+                    ]
+                    : (scene === 'sport'
+                        ? [
+                            { name: 'set_drive_mode', args: { mode: 'sport', exhaust: 'open' } },
+                            { name: 'set_ambient_light', args: { color: 'orange', brightness: 90 } },
+                        ]
+                        : (scene === 'night_drive'
+                            ? [
+                                { name: 'set_ambient_light', args: { color: 'blue', brightness: 45 } },
+                                { name: 'set_climate', args: { tempC: 23.5, fanLevel: 2, zone: 'both' } },
+                            ]
+                            : (scene === 'warm_up'
+                                ? [
+                                    { name: 'set_climate', args: { tempC: 25.0, zone: 'both' } },
+                                    { name: 'set_seat_comfort', args: { seat: speakerZone, heatingLevel: 2 } },
+                                    { name: 'set_ambient_light', args: { color: 'bronze', brightness: 75 } },
+                                ]
+                                : [
+                                    { name: 'set_ambient_light', args: { color: 'lilac', brightness: 55 } },
+                                    { name: 'set_climate', args: { tempC: 24.0, fanLevel: 2, zone: 'both' } },
+                                    { name: 'set_seat_comfort', args: { seat: speakerZone, massage: true } },
+                                ])));
+                const okSummaries = [];
+                for (let si = 0; si < steps.length; si++) {
+                    const sr = await this.executeTool(steps[si].name, steps[si].args, speakerZone);
+                    if (sr && sr.ok && sr.summaryVi) okSummaries.push(sr.summaryVi);
+                }
+                return {
+                    ok: okSummaries.length > 0,
+                    summaryVi: okSummaries.length > 0
+                        ? okSummaries.join(' · ')
+                        : 'Không thực thi được kịch bản này trên xe hiện tại.',
+                };
+            }
+
             case 'query_vehicle_status': {
-                if (await this.isProxyAvailable('tpms')) {
+                const topic = String(args.topic || 'all').toLowerCase();
+                if ((topic === 'all' || topic === 'tyres') && await this.isProxyAvailable('tpms')) {
                     try {
                         const tv = await this.nativeTick(() => this.proxies.tpms.getValue('statusTyrePressure', 1500));
                         this.applyTpmsStruct(tv);
                     } catch (e) {}
                 }
                 const t = this.state;
-                const parts = [
-                    'Dầu máy ' + t.oilTempC + '°C',
-                    'Nước mát ' + t.coolantTempC + '°C',
-                    'Bình ' + t.battery12v + 'V',
-                    'Xăng ' + t.fuelPercent + '% (' + t.rangeKm + ' km)',
-                ];
+                const warnings = [];
+                if (t.battery12v < 11.9) warnings.push('Cảnh báo bình 12V yếu (' + t.battery12v + 'V)');
+                if (t.rangeKm > 0 && t.rangeKm <= 50) warnings.push('Sắp hết xăng (còn ' + t.rangeKm + ' km)');
+                if (t.oilTempC > 122) warnings.push('Dầu máy cao (' + t.oilTempC + '°C)');
                 if (!t.liveCar || t.tyresLive) {
-                    parts.push('Lốp ' + t.tyresBar.fl + '/' + t.tyresBar.fr + '/' + t.tyresBar.rl + '/' + t.tyresBar.rr + ' bar');
+                    const lowT = ['fl', 'fr', 'rl', 'rr'].filter((k) => t.tyresBar[k] < 2.1);
+                    if (lowT.length) warnings.push('Lốp non hơi (' + lowT.map((k) => k.toUpperCase() + ' ' + t.tyresBar[k]).join(', ') + ' bar)');
                 }
+
+                let parts = [];
+                if (topic === 'tyres') {
+                    parts.push((!t.liveCar || t.tyresLive)
+                        ? ('Áp suất lốp: ' + t.tyresBar.fl + ' / ' + t.tyresBar.fr + ' / ' + t.tyresBar.rl + ' / ' + t.tyresBar.rr + ' bar')
+                        : 'Chưa đọc được cảm biến áp suất lốp TPMS');
+                } else if (topic === 'fuel') {
+                    parts.push('Xăng ' + t.fuelPercent + '% (đi được khoảng ' + t.rangeKm + ' km)');
+                } else if (topic === 'temp') {
+                    parts.push('Dầu máy ' + t.oilTempC + '°C · Nước mát ' + t.coolantTempC + '°C');
+                } else if (topic === 'battery') {
+                    parts.push('Bình ắc quy 12V: ' + t.battery12v + 'V');
+                } else if (topic === 'climate') {
+                    const c = t.climate;
+                    parts.push(c.on ? ('Điều hòa đang bật: Tài ' + c.tempDriverC + '°C · Phụ ' + c.tempPassengerC + '°C · Mức gió ' + c.fanLevel) : 'Điều hòa đang tắt');
+                } else {
+                    parts = [
+                        'Dầu máy ' + t.oilTempC + '°C',
+                        'Nước mát ' + t.coolantTempC + '°C',
+                        'Bình ' + t.battery12v + 'V',
+                        'Xăng ' + t.fuelPercent + '% (' + t.rangeKm + ' km)',
+                    ];
+                    if (!t.liveCar || t.tyresLive) {
+                        parts.push('Lốp ' + t.tyresBar.fl + '/' + t.tyresBar.fr + '/' + t.tyresBar.rl + '/' + t.tyresBar.rr + ' bar');
+                    }
+                }
+                if (warnings.length) parts.push(warnings.join(' · '));
                 return {
                     ok: true,
                     summaryVi: parts.join(' · '),
@@ -1523,6 +2207,8 @@ module.exports = {
     isCallStateActive,
     OEM_AMBIENT_COLORS,
     resolveAmbientColor,
+    enumKeyForValue,
+    decodeFesDriveMode,
     coerceByDataRef,
     snapBmwIhkaTempC,
     decodeSp18TempByte,

@@ -248,7 +248,7 @@ function draw(cv, G, t, v, act) {
 
     // Subtle Voice Examples Line
     cv.text(
-        fit(cv, 'Ví dụ: "Hey BMW điều hoà 22 độ" · "Hey BMW làm mát ghế mức 2" · "Đèn viền màu cam" · "Bài tiếp theo" · "Tình trạng xe"', 14, { literal: true, font: 'label' }, rw),
+        fit(cv, 'Ví dụ: "Hey BMW điều hoà 22 độ" · "Đèn màu cam" · "Chế độ Sport" · "Camera 360" · "Tình trạng xe"', 14, { literal: true, font: 'label' }, rw),
         rx,
         stripY + stripH + 28,
         14,

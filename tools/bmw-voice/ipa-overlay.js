@@ -597,7 +597,7 @@ class IpaOverlay {
         this.modeTag = o.wakeTriggered ? 'hey_bmw' : 'ptt';
         this.speakerZone = o.speakerZone === 'passenger' ? 'passenger' : 'driver';
         this.headline = o.headline || 'Xin chào, tôi đang lắng nghe…';
-        this.subline = o.subline || 'Nói câu lệnh Tiếng Việt · Ví dụ: "Điều hoà 22 độ", "Đèn màu cam", "Qua bài"';
+        this.subline = o.subline || 'Nói câu lệnh Tiếng Việt · Ví dụ: "Điều hoà 22 độ", "Đèn màu cam", "Chế độ Sport"';
         this.ok = true;
         this.micDb = -52;
         this.tick = 0;

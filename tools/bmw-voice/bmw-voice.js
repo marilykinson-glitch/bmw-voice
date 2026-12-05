@@ -31,7 +31,7 @@ const NluBrain = require('./nlu-brain');
 const OfflineAi = require('./offline-ai');
 const { IpaOverlay } = require('./ipa-overlay');
 
-const VERSION = '1.2.3';
+const VERSION = '1.3.0';
 const FW_TAG = 'bmw-voice';
 const APP_RE = /^bmw_voice\d*$/;
 
@@ -275,6 +275,7 @@ class BmwVoiceDaemon {
                 this.scheduleStatusWrite();
             },
             shouldFireImmediateShortPress: () => this.settings.pttTrigger === 'short_press',
+            isPttEnabled: () => this.settings.pttTrigger !== 'disabled',
             onPttEvent: (ev) => this.onSteeringWheelPtt(ev),
             onLog: (m) => this.log(m),
         });
@@ -287,7 +288,7 @@ class BmwVoiceDaemon {
             disconnectAmRoute: (cid) => this.car.disconnectAudioRoute(cid),
             shouldPause: () => !this.settings.handsFreeWake || !this.canHandleVoice() || !!this.car.state.callActive,
             onSpeechHint: () => {
-                if (!this.cfg.simMode && this.settings.apiKey && !(this.offlineProbe && this.offlineProbe.hasStt)) {
+                if (!this.cfg.simMode && this.settings.apiKey) {
                     Up.warmup(this.uplinkOpts).catch(() => {});
                 }
             },
@@ -422,7 +423,7 @@ class BmwVoiceDaemon {
                 writeAtomic(chimePath, buildWakeChimeWav(), 0o644);
             }
             this.micStream.holdCooldown(500);
-            return await this.car.playOverlayWav(chimePath, 240);
+            return await this.car.playOverlayWav(chimePath, 220, { tailMs: 60 });
         } catch (e) {
             return false;
         }
@@ -503,6 +504,7 @@ class BmwVoiceDaemon {
         // People react out loud to what the car just did; keep the wake listener shut from the
         // result until the reply starts playing (the playback hold below then takes over).
         this.micStream.holdCooldown(6000);
+        let played = false;
         try {
             const cacheDir = path.join(this.cfg.state, 'tts-cache');
             mkdirp(cacheDir);
@@ -577,10 +579,15 @@ class BmwVoiceDaemon {
             if (this.overlay.phase === 'result' && this.shouldShowOverlay()) {
                 this.overlay.extendHide(durMs + 900);
             }
-            return await this.car.playOverlayWav(outWav, durMs);
+            played = await this.car.playOverlayWav(outWav, durMs);
+            return played;
         } catch (e) {
             this.log('TTS speak warn: ' + e.message);
             return false;
+        } finally {
+            if (!played) {
+                this.micStream.resetCooldown(400);
+            }
         }
     }
 
@@ -699,6 +706,111 @@ class BmwVoiceDaemon {
         this.captureAndExecute({ fromSteeringWheel: true }).catch((e) => this.log('PTT error: ' + e.message));
     }
 
+    shouldSkipTts(turn) {
+        if (!turn || !Array.isArray(turn.actions)) return false;
+        return turn.actions.some((a) => a && a.tool === 'control_media' && a.args && a.args.action === 'mute' && a.ok);
+    }
+
+    isQuietCapture(cap) {
+        if (!cap) return true;
+        return cap.voicedChunks === 0
+            && typeof cap.snrDb === 'number'
+            && cap.snrDb < 2.2
+            && (typeof cap.peak !== 'number' || cap.peak < 250);
+    }
+
+    async _listenAndExecuteFollowUp(zone, opts) {
+        const o = opts || {};
+        if (!this.cfg.simMode && this.settings.apiKey) {
+            Up.warmup(this.uplinkOpts).catch(() => {});
+        }
+        this.assistantState = 'listening';
+        this.listenStartedAt = Date.now();
+        this.lastTurn = {
+            at: Date.now(),
+            ok: true,
+            idle: false,
+            speakerZone: zone,
+            transcript: 'Hey BMW',
+            replyVi: o.headline || 'Xin chào, tôi đang lắng nghe…',
+            actions: [],
+        };
+        if (this.shouldShowOverlay()) {
+            this.overlay.showListening({
+                wakeTriggered: true,
+                speakerZone: zone,
+                headline: o.headline || 'Xin chào, tôi đang lắng nghe…',
+                subline: o.subline || 'Mời nói câu lệnh Tiếng Việt · Ví dụ: "Điều hòa 22 độ", "Đèn màu cam", "Chế độ Sport"',
+            });
+        }
+        this.car.pulseIpaLight(zone === 'passenger' ? 'listenPassenger' : 'listenDriver').catch(() => {});
+        this.writeStatusFile(true);
+        if (o.pushOpenReason && this.car.state.gear !== 'R') {
+            this.pushHmiEvent('open', { reason: o.pushOpenReason });
+        }
+
+        await Promise.all([
+            this.car.duckMusicForListening({
+                hasRefChannel: this.micStream.hasRefChannel,
+                speakerPlaying: this.micStream.speakerPlaying,
+            }),
+            this.playWakeChime(),
+        ]);
+
+        let followCap;
+        try {
+            followCap = await this.micStream.capturePtt({
+                maxDurationSec: o.maxDurationSec || 5.0,
+                noPreroll: true,
+                outFile: path.join(this.cfg.run, 'capture.wav'),
+            });
+        } finally {
+            await this.car.restoreMusicAfterListening();
+        }
+        try { fs.writeFileSync(path.join(this.cfg.run, 'last_ptt.wav'), followCap.wavBuffer); } catch (e) {}
+        this.log((o.logPrefix || 'Follow-up') + ' clip: dur=' + followCap.analysis.durationMs + 'ms ch=' + followCap.analysis.channels
+            + ' L=' + followCap.analysis.leftDb + 'dB R=' + followCap.analysis.rightDb + 'dB snr=' + followCap.snrDb
+            + ' voiced=' + followCap.voicedChunks);
+        const followZone = (followCap.analysis && followCap.analysis.speakerZone === 'passenger') ? 'passenger' : zone;
+        this.micLevels = {
+            leftDb: followCap.analysis.leftDb,
+            rightDb: followCap.analysis.rightDb,
+        };
+        this.assistantState = 'thinking';
+        this.writeStatusFile(true);
+        if (this.shouldShowOverlay()) {
+            this.overlay.showThinking({ speakerZone: followZone });
+        }
+
+        const t0 = Date.now();
+        const followTurn = this.isQuietCapture(followCap)
+            ? {
+                at: Date.now(),
+                ok: false,
+                speakerZone: followZone,
+                transcript: '',
+                replyVi: o.quietMessage || 'Chưa nghe thấy câu lệnh - mời gọi "Hey BMW" rồi nói rõ lệnh điều khiển.',
+                actions: [],
+            }
+            : await NluBrain.processVoiceOrText({
+                audioWavBase64: followCap.wavBuffer.toString('base64'),
+                audioMimeType: 'audio/wav',
+                speakerZone: followZone,
+                wakeMode: false,
+                apiKey: this.settings.apiKey,
+                model: this.settings.model,
+                offlineDir: this.cfg.offlineDir,
+                offlineWorker: this.offlineWorker,
+                workDir: this.cfg.run,
+                carController: this.car,
+                uplinkOpts: this.uplinkOpts,
+            });
+        const elapsedMs = Date.now() - t0;
+        this.log((o.logPrefix || 'Follow-up') + ' result (' + (followTurn.engine || '') + ', ' + elapsedMs + 'ms): ok=' + !!followTurn.ok
+            + ' tr="' + (followTurn.transcript || '') + '" -> "' + (followTurn.replyVi || '') + '"');
+        return followTurn;
+    }
+
     async onLocalWakeDetected(ev) {
         if (this.turnBusy || this.assistantState !== 'idle') return;
         if (!this.settings.handsFreeWake || !this.canHandleVoice() || this.car.state.callActive) return;
@@ -713,88 +825,11 @@ class BmwVoiceDaemon {
 
         try {
             this.log('Offline KWS wake (' + ((ev && ev.keyword) || 'HEY_BMW') + ', ' + zone + ') -> instant assistant');
-            this.assistantState = 'listening';
-            this.listenStartedAt = Date.now();
-            this.lastTurn = {
-                at: Date.now(),
-                ok: true,
-                idle: false,
-                speakerZone: zone,
-                transcript: 'Hey BMW',
-                replyVi: 'Xin chào, tôi đang lắng nghe…',
-                actions: [],
-            };
-            // Paint full-screen IPA overlay IMMEDIATELY (<5ms after keyword detected)
-            if (this.shouldShowOverlay()) {
-                this.overlay.showListening({
-                    wakeTriggered: true,
-                    speakerZone: zone,
-                    headline: 'Xin chào, tôi đang lắng nghe…',
-                    subline: 'Mời nói câu lệnh Tiếng Việt · Ví dụ: "Điều hòa 22 độ", "Đèn màu cam", "Qua bài"',
-                });
-            }
-            this.car.pulseIpaLight(zone === 'passenger' ? 'listenPassenger' : 'listenDriver').catch(() => {});
-            this.writeStatusFile(true);
-            if (this.car.state.gear !== 'R') {
-                this.pushHmiEvent('open', { reason: 'hey_bmw' });
-            }
-
-            await this.car.duckMusicForListening({
-                hasRefChannel: this.micStream.hasRefChannel,
-                speakerPlaying: this.micStream.speakerPlaying,
+            const followTurn = await this._listenAndExecuteFollowUp(zone, {
+                pushOpenReason: 'hey_bmw',
+                logPrefix: 'Wake follow-up',
+                maxDurationSec: 5.0,
             });
-            await this.playWakeChime();
-
-            let followCap;
-            try {
-                followCap = await this.micStream.capturePtt({
-                    maxDurationSec: 5.0,
-                    noPreroll: true,
-                    outFile: path.join(this.cfg.run, 'capture.wav'),
-                });
-            } finally {
-                await this.car.restoreMusicAfterListening();
-            }
-            try { fs.writeFileSync(path.join(this.cfg.run, 'last_ptt.wav'), followCap.wavBuffer); } catch (e) {}
-            this.log('Wake follow-up clip: dur=' + followCap.analysis.durationMs + 'ms ch=' + followCap.analysis.channels
-                + ' L=' + followCap.analysis.leftDb + 'dB R=' + followCap.analysis.rightDb + 'dB snr=' + followCap.snrDb
-                + ' voiced=' + followCap.voicedChunks);
-            const followZone = (followCap.analysis && followCap.analysis.speakerZone === 'passenger') ? 'passenger' : zone;
-            this.micLevels = {
-                leftDb: followCap.analysis.leftDb,
-                rightDb: followCap.analysis.rightDb,
-            };
-            this.assistantState = 'thinking';
-            this.writeStatusFile(true);
-            if (this.shouldShowOverlay()) {
-                this.overlay.showThinking({ speakerZone: followZone });
-            }
-
-            const followTurn = (followCap.voicedChunks === 0 && typeof followCap.snrDb === 'number' && followCap.snrDb < 2.8)
-                ? {
-                    at: Date.now(),
-                    ok: false,
-                    speakerZone: followZone,
-                    transcript: '',
-                    replyVi: 'Chưa nghe thấy câu lệnh - mời gọi "Hey BMW" rồi nói rõ lệnh điều khiển.',
-                    actions: [],
-                }
-                : await NluBrain.processVoiceOrText({
-                    audioWavBase64: followCap.wavBuffer.toString('base64'),
-                    audioMimeType: 'audio/wav',
-                    speakerZone: followZone,
-                    wakeMode: false,
-                    apiKey: this.settings.apiKey,
-                    model: this.settings.model,
-                    offlineDir: this.cfg.offlineDir,
-                    offlineWorker: this.offlineWorker,
-                    workDir: this.cfg.run,
-                    carController: this.car,
-                    uplinkOpts: this.uplinkOpts,
-                });
-
-            this.log('Wake result (' + (followTurn.engine || '') + '): ok=' + !!followTurn.ok
-                + ' tr="' + (followTurn.transcript || '') + '" -> "' + (followTurn.replyVi || '') + '"');
             this.lastTurn = followTurn;
             this.assistantState = 'idle';
             this.car.pulseIpaLight('off').catch(() => {});
@@ -803,7 +838,9 @@ class BmwVoiceDaemon {
             if (this.shouldShowOverlay()) {
                 this.overlay.showResult(followTurn, 3600);
             }
-            this.speakReply(followTurn.replyVi).catch(() => {});
+            if (!this.shouldSkipTts(followTurn)) {
+                this.speakReply(followTurn.replyVi).catch(() => {});
+            }
         } catch (e) {
             this.assistantState = 'idle';
             this.overlay.hide();
@@ -825,16 +862,7 @@ class BmwVoiceDaemon {
         let turn = null;
         const zone = (utt.analysis && utt.analysis.speakerZone === 'passenger') ? 'passenger' : 'driver';
         const isShortWakeClip = !!(utt && typeof utt.durationMs === 'number' && utt.durationMs > 0 && utt.durationMs <= 1950);
-        // Second opinion from the on-device recogniser, logged next to the cloud verdict.
-        const offP = (this.offlineWorker && this.offlineWorker.sttReady)
-            ? OfflineAi.transcribeOfflineVi({
-                wavBase64: utt.wavBuffer.toString('base64'),
-                offlineDir: this.cfg.offlineDir,
-                workDir: this.cfg.run,
-                worker: this.offlineWorker,
-            }).then((r) => String((r && r.transcript) || ''), (e) => 'ERR ' + e.message)
-            : Promise.resolve(null);
-        let offText = null;
+        const t0 = Date.now();
         try {
             turn = await NluBrain.processVoiceOrText({
                 audioWavBase64: utt.wavBuffer.toString('base64'),
@@ -850,11 +878,10 @@ class BmwVoiceDaemon {
                 carController: this.car,
                 uplinkOpts: this.uplinkOpts,
             });
-            offText = await offP;
         } finally {
             this.wakeCheckBusy = false;
         }
-        const wakeDiag = ' eng=' + ((turn && turn.engine) || '') + ' off=' + (offText === null ? 'n/a' : '"' + offText + '"');
+        const wakeDiag = ' eng=' + ((turn && turn.engine) || '') + ' ms=' + (Date.now() - t0);
         if (turn && !turn.ignored) {
             this.wakeClipSeq = ((this.wakeClipSeq || 0) % 8) + 1;
             try { fs.writeFileSync(path.join(this.cfg.run, 'wake_ok_' + this.wakeClipSeq + '.wav'), utt.wavBuffer); } catch (e) {}
@@ -891,86 +918,11 @@ class BmwVoiceDaemon {
             // 2. 2-Step "Hey BMW" -> Open BMW Assistant screen / IPA Overlay & immediately listen for command!
             if (turn.wakeOnly) {
                 this.log('Hey BMW wake detected (' + zone + ') -> opening assistant for follow-up');
-                this.assistantState = 'listening';
-                this.listenStartedAt = Date.now();
-                this.lastTurn = {
-                    at: Date.now(),
-                    ok: true,
-                    idle: false,
-                    speakerZone: zone,
-                    transcript: 'Hey BMW',
-                    replyVi: 'Xin chào, tôi đang lắng nghe…',
-                    actions: [],
-                };
-                if (this.shouldShowOverlay()) {
-                    this.overlay.showListening({
-                        wakeTriggered: true,
-                        speakerZone: zone,
-                        headline: 'Xin chào, tôi đang lắng nghe…',
-                        subline: 'Mời nói câu lệnh Tiếng Việt · Ví dụ: "Điều hòa 22 độ", "Đèn màu cam", "Qua bài"',
-                    });
-                }
-                this.writeStatusFile(true);
-                if (this.car.state.gear !== 'R') {
-                    this.pushHmiEvent('open', { reason: 'hey_bmw' });
-                }
-                this.car.pulseIpaLight(zone === 'passenger' ? 'listenPassenger' : 'listenDriver').catch(() => {});
-                await this.car.duckMusicForListening({
-                hasRefChannel: this.micStream.hasRefChannel,
-                speakerPlaying: this.micStream.speakerPlaying,
-            });
-                await this.playWakeChime();
-
-                let followCap;
-                try {
-                    followCap = await this.micStream.capturePtt({
-                        maxDurationSec: 5.0,
-                        noPreroll: true,
-                        outFile: path.join(this.cfg.run, 'capture.wav'),
-                    });
-                } finally {
-                    await this.car.restoreMusicAfterListening();
-                }
-                try { fs.writeFileSync(path.join(this.cfg.run, 'last_ptt.wav'), followCap.wavBuffer); } catch (e) {}
-                this.log('Follow-up clip: dur=' + followCap.analysis.durationMs + 'ms ch=' + followCap.analysis.channels
-                    + ' L=' + followCap.analysis.leftDb + 'dB R=' + followCap.analysis.rightDb + 'dB snr=' + followCap.snrDb
-                    + ' voiced=' + followCap.voicedChunks);
-                const followZone = (followCap.analysis && followCap.analysis.speakerZone === 'passenger') ? 'passenger' : zone;
-                this.micLevels = {
-                    leftDb: followCap.analysis.leftDb,
-                    rightDb: followCap.analysis.rightDb,
-                };
-                this.assistantState = 'thinking';
-                this.writeStatusFile(true);
-                if (this.shouldShowOverlay()) {
-                    this.overlay.showThinking({ speakerZone: followZone });
-                }
-
-                const followTurn = (followCap.voicedChunks === 0 && typeof followCap.snrDb === 'number' && followCap.snrDb < 2.8)
-                    ? {
-                        at: Date.now(),
-                        ok: false,
-                        speakerZone: followZone,
-                        transcript: '',
-                        replyVi: 'Chưa nghe thấy câu lệnh - mời gọi "Hey BMW" rồi nói rõ lệnh điều khiển.',
-                        actions: [],
-                    }
-                    : await NluBrain.processVoiceOrText({
-                        audioWavBase64: followCap.wavBuffer.toString('base64'),
-                        audioMimeType: 'audio/wav',
-                        speakerZone: followZone,
-                        wakeMode: false,
-                        apiKey: this.settings.apiKey,
-                        model: this.settings.model,
-                        offlineDir: this.cfg.offlineDir,
-                        offlineWorker: this.offlineWorker,
-                        workDir: this.cfg.run,
-                        carController: this.car,
-                        uplinkOpts: this.uplinkOpts,
-                    });
-
-                this.log('Follow-up result (' + (followTurn.engine || '') + '): ok=' + !!followTurn.ok
-                    + ' tr="' + (followTurn.transcript || '') + '" -> "' + (followTurn.replyVi || '') + '"');
+                const followTurn = await this._listenAndExecuteFollowUp(zone, {
+                    pushOpenReason: 'hey_bmw',
+                    logPrefix: 'Follow-up',
+                    maxDurationSec: 5.0,
+                });
                 this.lastTurn = followTurn;
                 this.assistantState = 'idle';
                 this.car.pulseIpaLight('off').catch(() => {});
@@ -979,7 +931,9 @@ class BmwVoiceDaemon {
                 if (this.shouldShowOverlay()) {
                     this.overlay.showResult(followTurn, 3600);
                 }
-                this.speakReply(followTurn.replyVi).catch(() => {});
+                if (!this.shouldSkipTts(followTurn)) {
+                    this.speakReply(followTurn.replyVi).catch(() => {});
+                }
                 return;
             }
 
@@ -994,7 +948,9 @@ class BmwVoiceDaemon {
             } else if (!this.hmiAppVisible && this.car.state.gear !== 'R') {
                 this.pushHmiEvent('open_result', { holdMs: 3600 });
             }
-            this.speakReply(turn.replyVi).catch(() => {});
+            if (!this.shouldSkipTts(turn)) {
+                this.speakReply(turn.replyVi).catch(() => {});
+            }
         } catch (e) {
             this.assistantState = 'idle';
             this.overlay.hide();
@@ -1069,8 +1025,8 @@ class BmwVoiceDaemon {
             return { ok: false, turn: this.lastTurn };
         }
 
-        // Pre-warm TLS 1.3 socket in parallel when Gemini cloud is active or offline STT is still warming up
-        if (!this.cfg.simMode && this.settings.apiKey && !(this.offlineWorker && this.offlineWorker.sttReady)) {
+        // Pre-warm TLS 1.3 socket in parallel whenever Gemini key is present
+        if (!this.cfg.simMode && this.settings.apiKey) {
             Up.warmup(this.uplinkOpts).catch(() => {});
         }
 
@@ -1126,7 +1082,7 @@ class BmwVoiceDaemon {
                 + ' voiced=' + cap.voicedChunks);
 
             // Reject pure silence/road-hum clips locally without wasting a Gemini roundtrip or risking hallucinations
-            if (cap.voicedChunks === 0 && typeof cap.snrDb === 'number' && cap.snrDb < 2.8) {
+            if (this.isQuietCapture(cap)) {
                 const quietTurn = {
                     at: Date.now(),
                     ok: false,
@@ -1152,6 +1108,7 @@ class BmwVoiceDaemon {
                 this.overlay.showThinking({ speakerZone: zone });
             }
 
+            const t0 = Date.now();
             let turn = await NluBrain.processVoiceOrText({
                 audioWavBase64: cap.wavBuffer.toString('base64'),
                 audioMimeType: 'audio/wav',
@@ -1168,53 +1125,15 @@ class BmwVoiceDaemon {
 
             // If user pressed PTT and still said "Hey BMW" first, seamlessly record follow-up command!
             if (turn && turn.wakeOnly) {
-                this.assistantState = 'listening';
-                this.listenStartedAt = Date.now();
-                this.log('PTT result (' + (turn.engine || '') + '): ok=' + !!turn.ok
-                + ' tr="' + (turn.transcript || '') + '" -> "' + (turn.replyVi || '') + '"');
-            this.lastTurn = turn;
-                this.writeStatusFile(true);
-                if (this.shouldShowOverlay()) {
-                    this.overlay.showListening({
-                        wakeTriggered: true,
-                        speakerZone: zone,
-                        headline: 'Xin chào, mời nói câu lệnh tiếp theo…',
-                    });
-                }
-                await this.car.duckMusicForListening({
-                    hasRefChannel: this.micStream.hasRefChannel,
-                    speakerPlaying: this.micStream.speakerPlaying,
-                });
-                await this.playWakeChime();
-                try {
-                    cap = await this.micStream.capturePtt({
-                        maxDurationSec: 4.2,
-                        noPreroll: true,
-                        outFile: path.join(this.cfg.run, 'capture.wav'),
-                    });
-                } finally {
-                    await this.car.restoreMusicAfterListening();
-                }
-                zone = cap.analysis.speakerZone === 'passenger' ? 'passenger' : zone;
-                this.assistantState = 'thinking';
-                this.writeStatusFile(true);
-                if (this.shouldShowOverlay()) this.overlay.showThinking({ speakerZone: zone });
-                turn = await NluBrain.processVoiceOrText({
-                    audioWavBase64: cap.wavBuffer.toString('base64'),
-                    audioMimeType: 'audio/wav',
-                    speakerZone: zone,
-                    wakeMode: false,
-                    apiKey: this.settings.apiKey,
-                    model: this.settings.model,
-                    offlineDir: this.cfg.offlineDir,
-                    offlineWorker: this.offlineWorker,
-                    workDir: this.cfg.run,
-                    carController: this.car,
-                    uplinkOpts: this.uplinkOpts,
+                this.log('PTT wakeOnly (' + (turn.engine || '') + ', ' + (Date.now() - t0) + 'ms) -> follow-up listen');
+                turn = await this._listenAndExecuteFollowUp(zone, {
+                    headline: 'Xin chào, mời nói câu lệnh tiếp theo…',
+                    logPrefix: 'PTT follow-up',
+                    maxDurationSec: 4.2,
                 });
             }
 
-            this.log('PTT result (' + (turn.engine || '') + '): ok=' + !!turn.ok
+            this.log('PTT result (' + (turn.engine || '') + ', ' + (Date.now() - t0) + 'ms): ok=' + !!turn.ok
                 + ' tr="' + (turn.transcript || '') + '" -> "' + (turn.replyVi || '') + '"');
             this.lastTurn = turn;
             this.assistantState = 'idle';
@@ -1224,7 +1143,9 @@ class BmwVoiceDaemon {
             if (this.shouldShowOverlay()) {
                 this.overlay.showResult(turn, 3600);
             }
-            this.speakReply(turn.replyVi).catch(() => {});
+            if (!this.shouldSkipTts(turn)) {
+                this.speakReply(turn.replyVi).catch(() => {});
+            }
             return { ok: turn.ok, turn };
         } catch (e) {
             this.assistantState = 'idle';
@@ -1251,6 +1172,9 @@ class BmwVoiceDaemon {
 
     async handleTurn(input) {
         const req = input || {};
+        if (this.turnBusy || this.assistantState !== 'idle') {
+            return { ok: false, error: 'Đang xử lý lệnh khác' };
+        }
         this.turnBusy = true;
         try {
             let zone = req.speakerZone === 'passenger' ? 'passenger' : 'driver';
@@ -1284,9 +1208,9 @@ class BmwVoiceDaemon {
                 uplinkOpts: this.uplinkOpts,
             });
             if (!turn.ignored && !turn.wakeOnly) {
-                this.log('PTT result (' + (turn.engine || '') + '): ok=' + !!turn.ok
-                + ' tr="' + (turn.transcript || '') + '" -> "' + (turn.replyVi || '') + '"');
-            this.lastTurn = turn;
+                this.log('Ask result (' + (turn.engine || '') + '): ok=' + !!turn.ok
+                    + ' tr="' + (turn.transcript || '') + '" -> "' + (turn.replyVi || '') + '"');
+                this.lastTurn = turn;
                 this.assistantState = 'idle';
                 this.writeStatusFile(true);
                 if (this.shouldShowOverlay()) {
@@ -1418,6 +1342,14 @@ class BmwVoiceDaemon {
 
         if (pathname === '/api/state' && req.method === 'GET') {
             return sendJson(200, { ok: true, state: this.buildHmiState() });
+        }
+
+        if (pathname === '/api/logs' && req.method === 'GET') {
+            return sendJson(200, {
+                ok: true,
+                logs: this.logs.slice(-80),
+                proxies: this.car.state.availableProxies,
+            });
         }
 
         if (pathname === '/api/settings' && req.method === 'POST') {

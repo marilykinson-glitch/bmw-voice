@@ -13,6 +13,7 @@ const FILES = [
     'tools/bmw-voice/bmw-voice.js',
     'tools/bmw-voice/car-control.js',
     'tools/bmw-voice/nlu-brain.js',
+    'tools/bmw-voice/offline-ai.js',
     'tools/bmw-voice/mic-capture.js',
     'tools/bmw-voice/ipa-overlay.js',
     'tools/bmw-voice/uplink.js',

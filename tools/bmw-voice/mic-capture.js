@@ -355,6 +355,12 @@ class MicStreamEngine {
         this._sendCmd({ cmd: 'cooldown', ms: ms || 900 });
     }
 
+    resetCooldown(ms) {
+        const wait = typeof ms === 'number' ? Math.max(0, ms) : 0;
+        this.cooldownUntil = Date.now() + wait;
+        this._sendCmd({ cmd: 'cooldown', ms: wait });
+    }
+
     _sendCmd(obj) {
         if (!this.child || !this.child.stdin || this.child.stdin.destroyed) return false;
         try {
@@ -560,6 +566,7 @@ class MicStreamEngine {
                         analysis,
                         voicedChunks: typeof ev.voicedChunks === 'number' ? ev.voicedChunks : 4,
                         snrDb: typeof ev.snrDb === 'number' ? ev.snrDb : 8,
+                        peak: typeof ev.peak === 'number' ? ev.peak : 1000,
                         deviceUsed: ev.device || cand.hw,
                         instantStream: true,
                     });

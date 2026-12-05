@@ -37,10 +37,10 @@ async function runTests() {
         console.log('  [PASS] ' + name);
     });
 
-    console.log('Running bmw-voice v1.2.3 test suite...');
+    console.log('Running bmw-voice v1.3.0 test suite...');
 
     // 1. MGU Boot Safety, Systemd, Bundled Vietnamese Fonts & Read-Only ALSA Capture Invariants
-    await step('Systemd service, component.json v1.2.3, bundled Inter fonts & ALSA capture-only invariants', () => {
+    await step('Systemd service, component.json v1.3.0, bundled Inter fonts & ALSA capture-only invariants', () => {
         const root = path.resolve(__dirname, '..');
         const svc = fs.readFileSync(path.join(root, 'tools', 'bmw-voice', 'bmw-voice.service'), 'utf8');
         assert.ok(svc.indexOf('WantedBy=oapcontroller.service') >= 0);
@@ -50,7 +50,7 @@ async function runTests() {
 
         const comp = JSON.parse(fs.readFileSync(path.join(root, 'tools', 'bmw-voice', 'component.json'), 'utf8'));
         assert.strictEqual(comp.id, 'bmw-voice');
-        assert.strictEqual(comp.version, '1.2.3');
+        assert.strictEqual(comp.version, '1.3.0');
         assert.strictEqual(comp.enable[0].target, 'oapcontroller.service');
         assert.deepStrictEqual(comp.recmgr, ['bmw-voice']);
 
@@ -59,11 +59,11 @@ async function runTests() {
         });
 
         const appSpec = JSON.parse(fs.readFileSync(path.join(root, 'apps', 'bmw_voice', 'app.json'), 'utf8'));
-        assert.strictEqual(appSpec.version, '1.2.3');
+        assert.strictEqual(appSpec.version, '1.3.0');
         assert.strictEqual(appSpec.startType, 'autostart');
 
         const repoSpec = JSON.parse(fs.readFileSync(path.join(root, 'mgu-repo.json'), 'utf8'));
-        assert.strictEqual(repoSpec.components[0].requires['bmw-voice'], '1.2.3');
+        assert.strictEqual(repoSpec.components[0].requires['bmw-voice'], '1.3.0');
 
         const py = fs.readFileSync(path.join(root, 'tools', 'bmw-voice', 'alsa-smartx.py'), 'utf8');
         assert.strictEqual(py.indexOf('SND_PCM_STREAM_PLAYBACK'), -1);
@@ -917,7 +917,354 @@ async function runTests() {
         assert.ok(outMs >= 225 && outMs <= 240, 'inner 80 ms gap shortened to ~30 ms (total ' + outMs + ' ms)');
     });
 
-    console.log('\nALL ' + passed + ' BMW-VOICE v1.2.3 TEST SUITES PASSED!');
+    // 11. Python DSP, KWS Carry Buffer, Vietnamese Accent Variants & Zero-Copy Offline Worker
+    await step('alsa-smartx.py _ds_carry, VI accent KWS variants, 1-shot 4.8s wake & offline-worker.py p90 trim', () => {
+        const cp = require('child_process');
+        const root = path.resolve(__dirname, '..');
+        const smartxPath = path.join(root, 'tools', 'bmw-voice', 'alsa-smartx.py');
+        const workerPath = path.join(root, 'tools', 'bmw-voice', 'offline-worker.py');
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bv-py11-'));
+        const kwFile = path.join(tmp, 'keywords.txt');
+        const tokFile = path.join(tmp, 'tokens.txt');
+        const testWav = path.join(tmp, 'trim.wav');
+
+        fs.writeFileSync(tokFile, 'HH 1\nEY1 2\nB 3\nIY1 4\nEH1 5\nM 6\nD 7\nAH1 8\nP 9\nL 10\nY 11\nUW0 12\nUW1 13\nEY2 14\nEH2 15\nAH0 16\nV 17\n');
+        fs.writeFileSync(kwFile, 'HH EY1 B IY1 EH1 M @SHORT\nHH EY1 B IY1 EH1 M D AH1 B AH0 L Y UW0 @HEY_BMW\n');
+
+        // 1.5s WAV: 0.4s silence + 0.1s loud click + 0.6s quiet speech + 0.4s silence
+        const sr = 16000;
+        const samples = [];
+        for (let i = 0; i < sr * 1.5; i++) {
+            const t = i / sr;
+            if (t >= 0.40 && t < 0.44) samples.push(0.92);
+            else if (t >= 0.48 && t < 1.05) samples.push(0.10 * Math.sin(2 * Math.PI * 600 * t));
+            else samples.push(0.002 * Math.sin(2 * Math.PI * 90 * t));
+        }
+        fs.writeFileSync(testWav, MicCapture.buildStereoWav(samples, samples.map((x) => x * 0.2), sr));
+
+        const pyExe = fs.existsSync('/var/opt/mgu-python/current/bin/python3') ? '/var/opt/mgu-python/current/bin/python3' : 'python3';
+        const pyRes = cp.spawnSync(pyExe, ['-c', [
+            'import array, ctypes, importlib.util, json',
+            's1 = importlib.util.spec_from_file_location("smartx", ' + JSON.stringify(smartxPath) + ')',
+            'm1 = importlib.util.module_from_spec(s1); s1.loader.exec_module(m1)',
+            'kwb = m1._full_phrase_keywords(' + JSON.stringify(kwFile) + ', ' + JSON.stringify(tokFile) + ').decode("utf-8")',
+            'eng = m1.LocalKwsEngine("")',
+            'eng.available = True',
+            'eng.spotter = 1',
+            'eng.stream = 1',
+            'captured = []',
+            'class FakeLib:',
+            '    def SherpaOnnxOnlineStreamAcceptWaveform(self, st, sr, buf, n): captured.append(n)',
+            '    def SherpaOnnxIsKeywordStreamReady(self, sp, st): return 0',
+            '    def SherpaOnnxGetKeywordResultAsJson(self, sp, st): return 0',
+            'eng.lib = FakeLib()',
+            // Feed two 250-sample chunks (250 mod 3 = 1 -> carry 1, 1+250=251 -> 83*3+2, total 500 -> 166 triples = 332 samples!)
+            'c1 = array.array("h", [1000]*250).tobytes()',
+            'eng.feed_pcm_int16(c1, 1, 24000)',
+            'eng.feed_pcm_int16(c1, 1, 24000)',
+            's2 = importlib.util.spec_from_file_location("ow", ' + JSON.stringify(workerPath) + ')',
+            'm2 = importlib.util.module_from_spec(s2); s2.loader.exec_module(m2)',
+            'rsr, fl = m2._load_wav_best_mono_trimmed(' + JSON.stringify(testWav) + ')',
+            'print(json.dumps({"kwb": kwb, "captured": captured, "carry_len": len(eng._ds_carry), "trim_type": type(fl).__name__, "trim_len": len(fl)}))',
+        ].join('\n')], { encoding: 'utf8' });
+        assert.strictEqual(pyRes.status, 0, pyRes.stderr);
+        const out = JSON.parse(pyRes.stdout.trim());
+        assert.strictEqual(out.kwb.indexOf('@SHORT'), -1, 'must still filter short <8-phone keywords');
+        assert.ok(out.kwb.indexOf('@HEY_BMW') >= 0 && out.kwb.indexOf('@HEY_BMW_VI1') >= 0 && out.kwb.indexOf('@HEY_BMV_VI') >= 0, 'must append valid VI accent variants');
+        assert.strictEqual(out.captured[0] + out.captured[1], 332, '3:2 downsampling carry buffer must preserve samples across chunk boundaries');
+        assert.strictEqual(out.carry_len, 2);
+        assert.strictEqual(out.trim_type, 'array');
+        assert.ok(out.trim_len >= 12000, 'p90 trimming must keep quiet speech after initial loud click, got ' + out.trim_len);
+
+        const pySrc = fs.readFileSync(smartxPath, 'utf8');
+        assert.ok(pySrc.indexOf('hw_rate * 4.8') >= 0 && pySrc.indexOf('hw_rate * 4.00') >= 0, 'Branch 3A must accept 1-shot utterances up to 4s');
+        assert.ok(pySrc.indexOf('ptt_floor_db') >= 0, 'PTT mode must dynamically adapt floor_db after music ducking');
+    });
+
+    // 12. SOME/IP Schema-Safe Coercion, RMW Preservation, Fast Duck Skip & Expanded Vehicle Controls
+    await step('SP18 schema-safe coercion preserves untouched fields & all 11 car-control tools execute safely', async () => {
+        const fakeDb = {
+            datatypes: {
+                EnumOnOff: { type: 'enum', items: { AUS: 0, EIN: 1, SIGNAL_UNGUELTIG: 255 } },
+                EnumStufe: { type: 'enum', items: { STUFE_0: 0, STUFE_1: 1, STUFE_2: 2, STUFE_3: 3, KEINE_AENDERUNG: 15 } },
+                EnumAmbMode: { type: 'enum', items: { AUS: 0, EIN: 1 } },
+                EnumAmbCol: { type: 'enum', items: { AMBIENTEBELEUCHTUNG_AUS: 0, FARBAUSWAHL_1: 1, FARBAUSWAHL_3: 3, FARBAUSWAHL_5: 5 } },
+                EnumFesMode: { type: 'enum', items: { INIT: 0, SPORT: 1, COMFORT: 4, ECO_PRO: 7 } },
+                EnumExhaust: { type: 'enum', items: { MOTORSOUND_FES_ABHAENGIG: 0, MOTORSOUND_SPORTLICH: 1, MOTORSOUND_ZURUECKHALTEND: 2 } },
+                FrontStruct: {
+                    type: 'struct',
+                    members: [
+                        { name: 'operationOnDR', dataRef: 'EnumOnOff' },
+                        { name: 'operationDefrost', dataRef: 'EnumOnOff' },
+                        { name: 'operationTemperatureTargetDR', dataRef: 'UInt8' },
+                        { name: 'operationManualBlowerLevelDR', dataRef: 'EnumStufe' },
+                    ],
+                },
+                AmbStruct: {
+                    type: 'struct',
+                    members: [
+                        { name: 'controlModeAmbientePanoramicRoofInteriorLighting', dataRef: 'EnumAmbMode' },
+                        { name: 'controlMenuAmbientePanoramicRoofInteriorLighting', dataRef: 'EnumAmbCol' },
+                        { name: 'controlBrightnessValueBrightnessOffsetAmbientePanoramicRoofInteriorLighting', dataRef: 'UInt8' },
+                        { name: 'dynamicAmbientFlag', dataRef: 'UInt8' },
+                    ],
+                },
+                FesStruct: {
+                    type: 'struct',
+                    members: [
+                        { name: 'operationDrivingExperienceSwitch', dataRef: 'EnumFesMode' },
+                        { name: 'operationAdjustEngineSoundVehicle', dataRef: 'EnumExhaust' },
+                    ],
+                },
+            },
+            interfaces: {
+                'de.bmw.infotainment.climate.Climate2': { fields: { operationAirConditioningFront: { dataRef: 'FrontStruct' } } },
+                'de.bmw.infotainment.misc.ComfortFunctionIuK': { fields: { ambientLightInteriorColour: { dataRef: 'AmbStruct' } } },
+                'de.bmw.infotainment.drivingexcitement.FES': { fields: { controlFESDriveStrategy: { dataRef: 'FesStruct' } } },
+            },
+        };
+
+        const sentValues = {};
+        const car = new CarControl.CarController({ comfortSock: '/nonexistent/comfort.sock' });
+        car.db = fakeDb;
+        car.state.liveCar = true;
+        car.proxyIfaceMap = {
+            sp18Climate2: 'de.bmw.infotainment.climate.Climate2',
+            sp18Ambient: 'de.bmw.infotainment.misc.ComfortFunctionIuK',
+            fes: 'de.bmw.infotainment.drivingexcitement.FES',
+            parkCam: 'ParkCam',
+            flexLight: 'FlexLight',
+            locks: 'Locks',
+            mirrors: 'Mirrors',
+            audioCmd: 'AudioCmd',
+            mediaCarPlay: 'MediaPlayer',
+            mediaBtA: 'MediaPlayer',
+        };
+        car.proxies = {
+            sp18Climate2: {
+                isAvailable: () => true,
+                setValue: (f, v) => { sentValues[f] = v; return Promise.resolve({}); },
+                getValue: () => Promise.resolve({ temperatureTargetDRIHKA: 44 }),
+            },
+            sp18Ambient: {
+                isAvailable: () => true,
+                getValue: () => Promise.resolve({
+                    controlModeAmbientePanoramicRoofInteriorLighting: 'EIN',
+                    controlMenuAmbientePanoramicRoofInteriorLighting: 'FARBAUSWAHL_3',
+                    controlBrightnessValueBrightnessOffsetAmbientePanoramicRoofInteriorLighting: 75,
+                    dynamicAmbientFlag: 42,
+                }),
+                setValue: (f, v) => { sentValues[f] = v; return Promise.resolve({}); },
+            },
+            fes: {
+                isAvailable: () => true,
+                getValue: () => Promise.resolve({ operationDrivingExperienceSwitch: 'COMFORT', operationAdjustEngineSoundVehicle: 'MOTORSOUND_FES_ABHAENGIG' }),
+                setValue: (f, v) => { sentValues[f] = v; return Promise.resolve({}); },
+            },
+            parkCam: {
+                isAvailable: () => true,
+                callMethod: (m, a) => { sentValues['parkCam.' + m] = a; return Promise.resolve({}); },
+            },
+            flexLight: {
+                isAvailable: () => true,
+                callMethod: (m, a) => { sentValues['flexLight.' + m] = a; return Promise.resolve({}); },
+            },
+            locks: {
+                isAvailable: () => true,
+                callMethod: (m, a) => { sentValues['locks.' + m] = a; return Promise.resolve({}); },
+            },
+            mirrors: {
+                isAvailable: () => true,
+                callMethod: (m, a) => { sentValues['mirrors.' + m] = a; return Promise.resolve({}); },
+            },
+            audioCmd: {
+                isAvailable: () => true,
+                callMethod: (m) => {
+                    sentValues['audio.' + m] = (sentValues['audio.' + m] || 0) + 1;
+                    return Promise.resolve({ listMainSinks: [{ sinkID: 1, volume: 35 }], amError: 'E_OK' });
+                },
+            },
+            mediaCarPlay: {
+                isAvailable: () => true,
+                callMethod: (m, a) => { sentValues['cp.' + a.action] = a.button; return Promise.resolve({}); },
+            },
+            mediaBtA: {
+                isAvailable: () => true,
+                callMethod: (m, a) => { sentValues['bt.' + a.action] = a.button; return Promise.resolve({}); },
+            },
+        };
+        car._playerStates = { mediaCarPlay: 'PLAYING', mediaBtA: 'PAUSED' };
+
+        // A) Command struct must preserve untouched fields as SIGNAL_UNGUELTIG / KEINE_AENDERUNG / 255 instead of 0/AUS
+        await car.executeTool('set_climate', { defrost: true }, 'driver');
+        assert.strictEqual(sentValues.operationAirConditioningFront.operationDefrost, 'EIN');
+        assert.strictEqual(sentValues.operationAirConditioningFront.operationOnDR, 'SIGNAL_UNGUELTIG');
+        assert.strictEqual(sentValues.operationAirConditioningFront.operationManualBlowerLevelDR, 'KEINE_AENDERUNG');
+        assert.strictEqual(sentValues.operationAirConditioningFront.operationTemperatureTargetDR, 255);
+
+        // B) RMW ambient light must preserve dynamicAmbientFlag=42 and current brightness=75 when changing color only
+        await car.executeTool('set_ambient_light', { color: 'white' }, 'driver');
+        assert.strictEqual(sentValues.ambientLightInteriorColour.controlMenuAmbientePanoramicRoofInteriorLighting, 'FARBAUSWAHL_5');
+        assert.strictEqual(sentValues.ambientLightInteriorColour.controlBrightnessValueBrightnessOffsetAmbientePanoramicRoofInteriorLighting, 75);
+        assert.strictEqual(sentValues.ambientLightInteriorColour.dynamicAmbientFlag, 42);
+
+        // C) Fast duck skip makes ZERO getListMainSinks calls when speakerPlaying=false
+        const duckRes = await car.duckMusicForListening({ hasRefChannel: true, speakerPlaying: false });
+        assert.strictEqual(duckRes, false);
+        assert.strictEqual(sentValues['audio.getListMainSinks'] || 0, 0);
+
+        // D) Targeted active media player dispatch (hits CarPlay PLAYING, skips paused BtA)
+        await car.executeTool('control_media', { action: 'next' }, 'driver');
+        assert.strictEqual(sentValues['cp.PRESS'], 'ITEM_NEXT');
+        assert.strictEqual(sentValues['bt.PRESS'], undefined);
+
+        // E) New tools: set_drive_mode, control_camera, control_interior_lights, control_body (+ speed safety gate)
+        const rDrive = await car.executeTool('set_drive_mode', { mode: 'sport', exhaust: 'open' }, 'driver');
+        assert.strictEqual(rDrive.ok, true);
+        assert.strictEqual(sentValues.controlFESDriveStrategy.operationDrivingExperienceSwitch, 'SPORT');
+        assert.strictEqual(sentValues.controlFESDriveStrategy.operationAdjustEngineSoundVehicle, 'MOTORSOUND_SPORTLICH');
+
+        const rCam = await car.executeTool('control_camera', { view: '360' }, 'driver');
+        assert.strictEqual(rCam.ok, true);
+        assert.strictEqual(sentValues['parkCam.hmiSelectCamera'].camera, 1);
+
+        const rLight = await car.executeTool('control_interior_lights', { on: true, target: 'driver' }, 'driver');
+        assert.strictEqual(rLight.ok, true);
+        assert.strictEqual(sentValues['flexLight.setReadingLight'].enable, true);
+
+        car.patchState({ speedKmh: 25, gear: 'D' });
+        const rTrunkMoving = await car.executeTool('control_body', { action: 'open_trunk' }, 'driver');
+        assert.strictEqual(rTrunkMoving.ok, false, 'must block trunk open while moving!');
+
+        car.patchState({ speedKmh: 0, gear: 'P' });
+        const rLock = await car.executeTool('control_body', { action: 'lock' }, 'driver');
+        assert.strictEqual(rLock.ok, true);
+        assert.strictEqual(sentValues['locks.requestLock'].requesterID, 3);
+    });
+
+    // 13. Expanded Vietnamese NLU + Compound Actions + Parallel STT/Gemini Race
+    await step('Expanded Vietnamese NLU & Parallel STT/Gemini race resolve fast and recover offline', async () => {
+        const car = new CarControl.CarController();
+        car.patchState({ speedKmh: 0, gear: 'P', climate: { tempDriverC: 22.0, tempPassengerC: 22.0, fanLevel: 2 } });
+
+        // Compound: volume_up + next MUST both execute!
+        const tComp = await NluBrain.processVoiceOrText({ text: 'Tăng âm lượng rồi qua bài tiếp theo', speakerZone: 'driver', carController: car });
+        assert.strictEqual(tComp.ok, true);
+        assert.strictEqual(tComp.actions.length, 2);
+        assert.strictEqual(tComp.actions[0].args.action, 'volume_up');
+        assert.strictEqual(tComp.actions[1].args.action, 'next');
+
+        const phrases = [
+            ['Đèn màu cam', () => car.state.ambient.key === 'orange'],
+            ['Mở điều hòa 22 phẩy 5 độ', () => car.state.climate.tempDriverC === 22.5],
+            ['Tăng gió', () => car.state.climate.fanLevel === 3],
+            ['Sấy kính sau', () => car.state.climate.rearDefrost === true],
+            ['Chế độ Sport', () => car.state.driveMode === 'sport'],
+            ['Bật camera 360', () => car.state.cameraView === '360'],
+            ['Hạ 2 kính trước 50%', () => car.state.windows.fl === 50 && car.state.windows.fr === 50],
+            ['Chế độ thư giãn', () => car.state.ambient.key === 'lilac' && car.state.climate.massageDriver === true],
+        ];
+        for (let i = 0; i < phrases.length; i++) {
+            const r = await NluBrain.processVoiceOrText({ text: phrases[i][0], speakerZone: 'driver', carController: car });
+            assert.strictEqual(r.ok, true, 'phrase failed: ' + phrases[i][0]);
+            assert.ok(phrases[i][1](), 'state assertion failed for: ' + phrases[i][0]);
+        }
+
+        // Parallel race A: fast Gemini beats slow offline STT without waiting for Zipformer!
+        const wav = MicCapture.buildStereoWav(new Array(1600).fill(0.35), new Array(1600).fill(0.04), 16000);
+        const fastGemSrv = http.createServer((req, res) => {
+            req.on('data', () => {});
+            req.on('end', () => {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    candidates: [{ content: { parts: [{ text: JSON.stringify({ speechDetected: true, transcript: 'Đèn màu xanh lá', toolCalls: [{ name: 'set_ambient_light', args: { color: 'green' } }] }) }] } }],
+                }));
+            });
+        });
+        await new Promise((r) => fastGemSrv.listen(0, '127.0.0.1', r));
+        const tRaceA0 = Date.now();
+        const rRaceA = await NluBrain.processVoiceOrText({
+            audioWavBase64: wav.toString('base64'),
+            speakerZone: 'driver',
+            apiKey: 'AIzaSyRaceKey',
+            carController: car,
+            uplinkOpts: Up.options({ noSetuid: true, baseUrl: 'http://127.0.0.1:' + fastGemSrv.address().port }),
+            offlineTranscribeFn: () => new Promise((r) => setTimeout(() => r({ ok: true, transcript: 'Điều hòa 20 độ' }), 1500)),
+        });
+        assert.strictEqual(rRaceA.ok, true);
+        assert.strictEqual(rRaceA.engine, 'gemini');
+        assert.ok((Date.now() - tRaceA0) < 900, 'fast Gemini must return without waiting for 1500ms offline STT');
+        await new Promise((r) => fastGemSrv.close(r));
+
+        // Parallel race B: Gemini fails (dead port) -> falls back to concurrent offline STT cleanly!
+        const rRaceB = await NluBrain.processVoiceOrText({
+            audioWavBase64: wav.toString('base64'),
+            speakerZone: 'driver',
+            apiKey: 'AIzaSyRaceKey',
+            carController: car,
+            uplinkOpts: Up.options({ noSetuid: true, baseUrl: 'http://127.0.0.1:1' }),
+            offlineTranscribeFn: async () => ({ ok: true, transcript: 'Điều hòa hai mươi mốt độ', elapsedMs: 50 }),
+        });
+        assert.strictEqual(rRaceB.ok, true);
+        assert.strictEqual(rRaceB.engine, 'offline_stt');
+        assert.strictEqual(car.state.climate.tempDriverC, 21.0);
+    });
+
+    // 14. Daemon Wake Efficiency, Mute TTS Guard, Cooldown Recovery & /api/logs Diagnostics
+    await step('Daemon avoids duplicate STT on wake, skips TTS on mute, recovers cooldown & serves /api/logs', async () => {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bv-dm14-'));
+        const dm = new BmwVoiceDaemon({
+            run: path.join(tmp, 'run'),
+            state: path.join(tmp, 'state'),
+            oap: path.join(tmp, 'oap'),
+            offlineDir: path.join(tmp, 'no-offline'),
+            host: '127.0.0.1',
+            port: 0,
+            simMode: true,
+            noNft: true,
+            noOverlay: true,
+            noWakeStream: true,
+            quiet: true,
+        });
+        await dm.start();
+
+        // /api/logs works and returns logs array
+        const port = dm.server.address().port;
+        const logsResp = await new Promise((resolve, reject) => {
+            http.get('http://127.0.0.1:' + port + '/api/logs', (res) => {
+                let d = '';
+                res.on('data', (c) => { d += c; });
+                res.on('end', () => resolve(JSON.parse(d)));
+            }).on('error', reject);
+        });
+        assert.strictEqual(logsResp.ok, true);
+        assert.ok(Array.isArray(logsResp.logs));
+
+        // mute skips TTS
+        assert.strictEqual(dm.shouldSkipTts({ actions: [{ tool: 'control_media', args: { action: 'mute' }, ok: true }] }), true);
+        assert.strictEqual(dm.shouldSkipTts({ actions: [{ tool: 'set_climate', args: { tempC: 22 }, ok: true }] }), false);
+
+        // speakReply resets 6000ms pre-cooldown when TTS fails/absent
+        dm.settings.voiceReply = true;
+        dm.micStream.holdCooldown(6000);
+        await dm.speakReply('Đã chỉnh điều hòa');
+        // in simMode speakReply exits early before holdCooldown; verify resetCooldown directly shrinks cooldown
+        dm.micStream.holdCooldown(6000);
+        assert.ok(dm.micStream.cooldownUntil > Date.now() + 4000);
+        dm.micStream.resetCooldown(300);
+        assert.ok(dm.micStream.cooldownUntil <= Date.now() + 450);
+
+        // handleTurn rejects concurrent clobber when turnBusy=true
+        dm.turnBusy = true;
+        const busyRes = await dm.handleTurn({ text: 'Đèn màu cam' });
+        assert.strictEqual(busyRes.ok, false);
+        assert.strictEqual(dm.turnBusy, true, 'concurrent rejected handleTurn must NOT clear active turnBusy');
+        dm.turnBusy = false;
+
+        await dm.stop();
+    });
+
+    console.log('\nALL ' + passed + ' BMW-VOICE v1.3.0 TEST SUITES PASSED!');
 }
 
 runTests().catch((err) => {

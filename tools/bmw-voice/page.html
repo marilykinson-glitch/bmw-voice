@@ -121,12 +121,25 @@
     <div class="chips">
       <span class="chip" onclick="sendCmd('Hey BMW điều hoà 22 độ mức gió 3')">Hey BMW · Điều hoà 22°C</span>
       <span class="chip" onclick="sendCmd('Làm mát ghế tài mức 2')">Làm mát ghế mức 2</span>
-      <span class="chip" onclick="sendCmd('Đèn viền màu cam độ sáng 85%')">Đèn viền Cam 85%</span>
-      <span class="chip" onclick="sendCmd('Âm lượng 30%')">Âm lượng 30%</span>
-      <span class="chip" onclick="sendCmd('Bài tiếp theo')">Bài tiếp theo</span>
+      <span class="chip" onclick="sendCmd('Đèn màu cam độ sáng 85%')">Đèn màu cam 85%</span>
+      <span class="chip" onclick="sendCmd('Sấy kính sau')">Sấy kính sau</span>
+      <span class="chip" onclick="sendCmd('Chế độ Sport')">Chế độ Sport</span>
+      <span class="chip" onclick="sendCmd('Bật camera 360')">Camera 360</span>
+      <span class="chip" onclick="sendCmd('Chế độ thư giãn')">Chế độ Chill</span>
+      <span class="chip" onclick="sendCmd('Khóa cửa xe')">Khóa cửa</span>
+      <span class="chip" onclick="sendCmd('Mở cốp sau')">Mở cốp</span>
       <span class="chip" onclick="sendCmd('Tình trạng xe')">Tình trạng xe</span>
     </div>
     <div class="result" id="lastResult">Sẵn sàng nhận lệnh.</div>
+  </div>
+
+  <div class="panel">
+    <h2>3. Nhật ký hệ thống (Diagnostics)</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+      <span class="meta" style="margin:0" id="proxyInfo">Kênh SOME/IP: đang kiểm tra…</span>
+      <button class="btn" style="width:auto;padding:7px 14px;font-size:13px;" onclick="loadLogs()">Tải nhật ký</button>
+    </div>
+    <pre id="diagLogs" style="background:#090e1a;border:1px solid var(--border);border-radius:10px;padding:10px;font-size:11.5px;color:#cbd5e1;max-height:220px;overflow:auto;white-space:pre-wrap;">Bấm "Tải nhật ký" để xem log bắt giọng và lệnh SOME/IP trên xe.</pre>
   </div>
 </div>
 
@@ -211,6 +224,16 @@
     api('/api/ask', 'POST', { text: q }).then(function(r) {
       if (r.ok) render(r.state);
     });
+  }
+
+  function loadLogs() {
+    api('/api/logs', 'GET').then(function(r) {
+      if (!r || !r.ok) return;
+      var px = Array.isArray(r.proxies) ? r.proxies : [];
+      document.getElementById('proxyInfo').textContent = 'Kênh SOME/IP (' + px.length + '): ' + (px.join(', ') || 'chưa có');
+      var lines = Array.isArray(r.logs) ? r.logs : [];
+      document.getElementById('diagLogs').textContent = lines.length ? lines.slice(-40).join('\n') : '(Chưa có log)';
+    }).catch(function() {});
   }
 
   function refresh() {

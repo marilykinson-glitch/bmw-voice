@@ -105,12 +105,17 @@ mgu.run({
             }
         }
 
+        function isVoiceReady(s) {
+            return !!(s && (s.hasVoiceReady || (s.settings && s.settings.hasApiKey) || (s.offline && s.offline.stt)));
+        }
+
         function applyStatus(s, now) {
             const fresh = (s && typeof s.at === 'number' && Math.abs(now - s.at) < STALE_MS) ? s : null;
             status = fresh;
-            if (status && !userClosedQr && status.settings && !status.settings.hasApiKey) {
+            const ready = isVoiceReady(status);
+            if (status && !userClosedQr && !ready) {
                 showQr = true;
-            } else if (status && status.settings && status.settings.hasApiKey && !userClosedQr) {
+            } else if (status && ready && !userClosedQr) {
                 userClosedQr = true;
                 showQr = false;
             }
@@ -345,7 +350,7 @@ mgu.run({
             triggerMic: () => {
                 autoOpenedByVoice = false;
                 clearVoicePopTimers();
-                if (status && status.settings && !status.settings.hasApiKey) {
+                if (status && !isVoiceReady(status)) {
                     showQr = true;
                     return repaint(true);
                 }
@@ -398,6 +403,8 @@ mgu.run({
                 ipCount: (s && Array.isArray(s.ips)) ? s.ips.length : 1,
                 assistantState: effState,
                 wakeStatus: (s && s.wakeStatus) || 'off',
+                hasVoiceReady: !!(s && s.hasVoiceReady),
+                offline: (s && s.offline) || { kws: false, stt: false, tts: false },
                 settings: (s && s.settings) || { hasApiKey: false, apiKeyMasked: '', handsFreeWake: true },
                 car: (s && s.car) || {
                     climate: { on: true, tempDriverC: 22.5, tempPassengerC: 22.5, fanLevel: 2, seatHeatDriver: 0, seatCoolDriver: 0 },
@@ -481,6 +488,6 @@ mgu.run({
         ui.onClick('BTN_QR', acts.toggleQr);
 
         await render();
-        log.info('bmw_voice v1.2.3 ready');
+        log.info('bmw_voice v1.3.0 ready');
     },
 });

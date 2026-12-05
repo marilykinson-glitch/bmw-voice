@@ -124,22 +124,58 @@ class _SherpaKeywordSpotterConfig(ctypes.Structure):
 
 KWS_MIN_PHONES = 8
 
+VI_ACCENT_WAKE_VARIANTS = (
+    "HH EY1 B IY1 EH1 M D AH1 P L Y UW0 @HEY_BMW_VI1",
+    "HH EY1 B IY1 EH1 M D AH1 P L UW1 @HEY_BMW_VI2",
+    "HH EY1 B EY1 EH1 M D AH1 B AH0 L Y UW0 @HEY_BMW_VI3",
+    "HH EY1 B EY1 EH1 M V IY1 @HEY_BMV_VI",
+    "HH EY1 B IY1 EH1 M V IY1 @HEY_BMV_VI2",
+)
 
-def _full_phrase_keywords(path):
-    """Keyword lines with at least KWS_MIN_PHONES phones, as bytes; b"" if none qualify."""
+
+def _load_valid_tokens(tok_path):
+    valid = set()
+    if not tok_path or not os.path.exists(tok_path):
+        return valid
+    try:
+        with open(tok_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.strip().split()
+                if parts:
+                    valid.add(parts[0])
+    except Exception:
+        return set()
+    return valid
+
+
+def _full_phrase_keywords(path, tok_path=None):
+    """Keyword lines with at least KWS_MIN_PHONES phones (+ valid VI accent variants), as bytes."""
     keep = []
+    seen = set()
+    valid_tokens = _load_valid_tokens(tok_path) if tok_path else set()
+
+    def _add_if_valid(line):
+        line = line.strip()
+        if not line or line.startswith("#") or line in seen:
+            return
+        phones = line.split("@", 1)[0].split()
+        phones = [t for t in phones if not t.startswith(":") and not t.startswith("#")]
+        if len(phones) < KWS_MIN_PHONES:
+            return
+        if valid_tokens and not all(t in valid_tokens for t in phones):
+            return
+        seen.add(line)
+        keep.append(line)
+
     try:
         with open(path, "r", encoding="utf-8") as fh:
             for line in fh:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                phones = line.split("@", 1)[0].split()
-                phones = [t for t in phones if not t.startswith(":") and not t.startswith("#")]
-                if len(phones) >= KWS_MIN_PHONES:
-                    keep.append(line)
+                _add_if_valid(line)
     except Exception:
-        return b""
+        pass
+    if valid_tokens:
+        for vline in VI_ACCENT_WAKE_VARIANTS:
+            _add_if_valid(vline)
     if not keep:
         return b""
     return ("\n".join(keep) + "\n").encode("utf-8")
@@ -165,7 +201,7 @@ class LocalKwsEngine:
         self.available = False
         self.error = ""
         self._keepalive = []
-        self._ds_carry = None
+        self._ds_carry = []
         self._hp_xp = 0.0
         self._hp_yp = 0.0
         self._agc_gain = 1.0
@@ -244,10 +280,10 @@ class LocalKwsEngine:
             # Drive log 2026-11-29: the 5-phone "hey bim" entries fired on ordinary cabin talk
             # while the full phrase did not need them, so only full-length phrases are spotted
             # here; short or unclear calls still go through the wake-clip check.
-            b_kwbuf = _full_phrase_keywords(kwf)
+            b_kwbuf = _full_phrase_keywords(kwf, tok)
             self._keepalive.append(b_kwbuf)
-            cfg.keywords_score = 2.0
-            cfg.keywords_threshold = 0.18
+            cfg.keywords_score = 2.2
+            cfg.keywords_threshold = 0.14
             if b_kwbuf:
                 cfg.keywords_buf = b_kwbuf
                 cfg.keywords_buf_size = len(b_kwbuf)
@@ -273,6 +309,7 @@ class LocalKwsEngine:
             self.close()
 
     def reset(self):
+        self._ds_carry = []
         self._hp_xp = 0.0
         self._hp_yp = 0.0
         self._agc_gain = 1.0
@@ -337,14 +374,18 @@ class LocalKwsEngine:
         g = self._agc_gain
         inv = g / 32768.0
 
-        if sr == 24000 and len(hp) >= 3:
-            # Clean 3:2 linear downsample to 16 kHz in float domain
-            n_triples = len(hp) // 3
+        if sr == 24000:
+            # Clean 3:2 linear downsample to 16 kHz in float domain with carry buffer across chunks
+            hp_buf = self._ds_carry + hp if self._ds_carry else hp
+            n_triples = len(hp_buf) // 3
+            self._ds_carry = hp_buf[n_triples * 3 :]
+            if n_triples <= 0:
+                return ""
             ds = []
             for i in range(n_triples):
                 b = i * 3
-                v0 = hp[b] * inv
-                v1 = ((hp[b + 1] + hp[b + 2]) * 0.5) * inv
+                v0 = hp_buf[b] * inv
+                v1 = ((hp_buf[b + 1] + hp_buf[b + 2]) * 0.5) * inv
                 if v0 > 0.98:
                     v0 = 0.98
                 elif v0 < -0.98:
@@ -891,6 +932,7 @@ def run_stream_daemon(device, work_dir, rate=24000, hw_channels=8, offline_dir="
         ptt_voiced = 0
         ptt_voiced_frames = 0
         ptt_quiet_frames = 0
+        ptt_floor_db = -46.0
         ptt_req_id = 0
         last_level_emit = 0.0
 
@@ -917,6 +959,8 @@ def run_stream_daemon(device, work_dir, rate=24000, hw_channels=8, offline_dir="
                 if cname == "ptt":
                     mode = "ptt"
                     wake_active = False
+                    kws_active = False
+                    kws_hangover_until = 0.0
                     wake_buf.clear()
                     kws.reset()
                     ptt_buf = bytearray()
@@ -930,6 +974,7 @@ def run_stream_daemon(device, work_dir, rate=24000, hw_channels=8, offline_dir="
                     ptt_voiced = 0
                     ptt_voiced_frames = 0
                     ptt_quiet_frames = 0
+                    ptt_floor_db = min(floor_db, -45.0) if speaker_playing else min(floor_db, -36.0)
                     ptt_req_id = int(c.get("reqId", 0))
                     _emit_json({"event": "ptt_started", "reqId": ptt_req_id})
                 elif cname == "ptt_stop" and mode == "ptt":
@@ -1004,19 +1049,25 @@ def run_stream_daemon(device, work_dir, rate=24000, hw_channels=8, offline_dir="
                     last_level_emit = now
                     _emit_json({"event": "mic_level", "db": db})
 
-                is_voiced = (db >= max(-48.0, floor_db + 4.8)) and (pk >= 100) and (0.015 <= zcr <= 0.75)
+                if ptt_voiced_frames < int(hw_rate * 0.12) and db > -85.0 and db < (ptt_floor_db + 3.5):
+                    if db < ptt_floor_db:
+                        ptt_floor_db = max(-62.0, min(-26.0, ptt_floor_db * 0.50 + db * 0.50))
+                    else:
+                        ptt_floor_db = max(-62.0, min(-26.0, ptt_floor_db * 0.65 + db * 0.35))
+
+                is_voiced = (db >= max(-48.0, ptt_floor_db + 4.2)) and (pk >= 90) and (0.015 <= zcr <= 0.78)
                 if is_voiced:
                     ptt_voiced += 1
                     ptt_voiced_frames += got
                     ptt_quiet_frames = 0
-                elif ptt_voiced_frames >= int(hw_rate * 0.28):
+                elif ptt_voiced_frames >= int(hw_rate * 0.20):
                     ptt_quiet_frames += got
 
-                # Frame-accurate timing (SmartXbar reads ~22ms per call): wait >=1.40s total & 0.80s pause
+                # Frame-accurate timing: snappy 0.50s pause after >=0.20s voiced and >=0.90s total
                 done_early = (
-                    ptt_voiced_frames >= int(hw_rate * 0.28)
-                    and ptt_quiet_frames >= int(hw_rate * 0.80)
-                    and ptt_frames >= int(hw_rate * 1.40)
+                    ptt_voiced_frames >= int(hw_rate * 0.20)
+                    and ptt_quiet_frames >= int(hw_rate * 0.50)
+                    and ptt_frames >= int(hw_rate * 0.90)
                 )
                 if done_early or ptt_frames >= ptt_max_frames:
                     out_wav = os.path.join(work_dir, "ptt_clip.wav")
@@ -1032,6 +1083,7 @@ def run_stream_daemon(device, work_dir, rate=24000, hw_channels=8, offline_dir="
                         "durationMs": dur_ms,
                         "peak": f_peak,
                         "snrDb": snr_db,
+                        "floorDb": round(ptt_floor_db, 1),
                         "voicedChunks": ptt_voiced,
                         "device": device,
                     })
@@ -1066,6 +1118,33 @@ def run_stream_daemon(device, work_dir, rate=24000, hw_channels=8, offline_dir="
                 if has_speech:
                     if not kws_active:
                         kws_active = True
+                        # Feed recent ~500ms preroll chunks so first syllable "Hey" is never lost
+                        for pre_ch in list(preroll)[-11:-1]:
+                            kw_pre = kws.feed_pcm_int16(pre_ch, out_channels, hw_rate)
+                            if kw_pre:
+                                recent_pcm = b"".join(list(preroll)[-10:])
+                                r_db, r_pk, _ = _speech_band_db_peak_zcr(recent_pcm, out_channels)
+                                if max(db, r_db) >= max(-52.0, floor_db + 3.8) or max(pk, r_pk) >= 110:
+                                    ldb, rdb = _stereo_lr_db(recent_pcm, out_channels)
+                                    wake_cooldown_until = time.monotonic() + 1.80
+                                    kws_active = False
+                                    kws_hangover_until = 0.0
+                                    wake_active = False
+                                    wake_buf.clear()
+                                    kws.reset()
+                                    _emit_json({
+                                        "event": "local_wake",
+                                        "keyword": kw_pre,
+                                        "leftDb": ldb,
+                                        "rightDb": rdb,
+                                        "device": device,
+                                    })
+                                    break
+                                else:
+                                    kws.reset()
+                    if now < wake_cooldown_until:
+                        continue
+                    if not wake_active:
                         wake_active = True
                         wake_buf = bytearray()
                         for ch_bytes in list(preroll)[-10:]:
@@ -1074,34 +1153,18 @@ def run_stream_daemon(device, work_dir, rate=24000, hw_channels=8, offline_dir="
                         wake_voiced = 1
                         wake_voiced_frames = got
                         wake_quiet_frames = 0
-                        # Feed recent ~500ms preroll chunks so first syllable "Hey" is never lost
-                        for pre_ch in list(preroll)[-11:-1]:
-                            kw_pre = kws.feed_pcm_int16(pre_ch, out_channels, hw_rate)
-                            if kw_pre:
-                                recent_pcm = b"".join(list(preroll)[-10:])
-                                ldb, rdb = _stereo_lr_db(recent_pcm, out_channels)
-                                wake_cooldown_until = time.monotonic() + 1.80
-                                kws_active = False
-                                kws_hangover_until = 0.0
-                                wake_active = False
-                                wake_buf.clear()
-                                kws.reset()
-                                _emit_json({
-                                    "event": "local_wake",
-                                    "keyword": kw_pre,
-                                    "leftDb": ldb,
-                                    "rightDb": rdb,
-                                    "device": device,
-                                })
-                                break
+                        wake_hint_sent = False
                     else:
-                        if wake_active:
-                            wake_buf.extend(chunk_out)
-                            wake_frames += got
-                            wake_voiced += 1
-                            wake_voiced_frames += got
-                            wake_quiet_frames = 0
-                    kws_hangover_until = now + 1.80
+                        wake_buf.extend(chunk_out)
+                        wake_frames += got
+                        wake_voiced += 1
+                        wake_voiced_frames += got
+                        wake_quiet_frames = 0
+                        if not wake_hint_sent and wake_voiced_frames >= int(hw_rate * 0.14) and (now - last_hint_at) > 3.5:
+                            wake_hint_sent = True
+                            last_hint_at = now
+                            _emit_json({"event": "speech_hint"})
+                    kws_hangover_until = now + 1.50
                 else:
                     if wake_active:
                         wake_buf.extend(chunk_out)
@@ -1122,36 +1185,41 @@ def run_stream_daemon(device, work_dir, rate=24000, hw_channels=8, offline_dir="
                         kw = kws.feed_pcm_int16(chunk_out, out_channels, hw_rate)
                         if kw:
                             recent_pcm = b"".join(list(preroll)[-10:])
-                            ldb, rdb = _stereo_lr_db(recent_pcm, out_channels)
-                            wake_cooldown_until = time.monotonic() + 1.80
-                            kws_active = False
-                            kws_hangover_until = 0.0
-                            wake_active = False
-                            wake_buf.clear()
-                            kws.reset()
-                            _emit_json({
-                                "event": "local_wake",
-                                "keyword": kw,
-                                "leftDb": ldb,
-                                "rightDb": rdb,
-                                "device": device,
-                            })
-                            continue
+                            r_db, r_pk, _ = _speech_band_db_peak_zcr(recent_pcm, out_channels)
+                            if max(db, r_db) >= max(-52.0, floor_db + 3.8) or max(pk, r_pk) >= 110:
+                                ldb, rdb = _stereo_lr_db(recent_pcm, out_channels)
+                                wake_cooldown_until = time.monotonic() + 1.80
+                                kws_active = False
+                                kws_hangover_until = 0.0
+                                wake_active = False
+                                wake_buf.clear()
+                                kws.reset()
+                                _emit_json({
+                                    "event": "local_wake",
+                                    "keyword": kw,
+                                    "leftDb": ldb,
+                                    "rightDb": rdb,
+                                    "device": device,
+                                })
+                                continue
+                            else:
+                                kws.reset()
                     else:
                         kws_active = False
                         kws.reset()
 
-                # Fallback if KWS missed accented "Hey BMW": check short clear utterance once on pause!
+                # Fallback if KWS missed accented "Hey BMW" or 1-shot "Hey BMW + command": check utterance on pause!
                 if wake_active:
-                    if wake_frames > int(hw_rate * 2.8):
+                    quiet_target = int(hw_rate * (0.32 if wake_voiced_frames <= int(hw_rate * 1.15) else 0.48))
+                    if wake_frames > int(hw_rate * 4.8):
                         wake_active = False
                         wake_buf.clear()
-                    elif wake_quiet_frames >= int(hw_rate * 0.42):
-                        if int(hw_rate * 0.25) <= wake_voiced_frames <= int(hw_rate * 1.90):
+                    elif wake_quiet_frames >= quiet_target:
+                        if int(hw_rate * 0.22) <= wake_voiced_frames <= int(hw_rate * 4.00):
                             boosted, f_ch, f_rate, f_peak, snr_db = _condition_and_boost_pcm(
                                 bytes(wake_buf), out_channels, hw_rate
                             )
-                            if snr_db >= 2.8 and f_peak >= 320:
+                            if snr_db >= 2.6 and f_peak >= 300:
                                 out_wav = os.path.join(work_dir, "wake_clip.wav")
                                 _write_wav_atomic(out_wav, f_ch, f_rate, boosted)
                                 dur_ms = int(round((len(boosted) / float(max(1, f_ch * 2 * f_rate))) * 1000))
